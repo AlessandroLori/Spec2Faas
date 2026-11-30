@@ -31,13 +31,17 @@ class ProviderPythonReferenceRunner:
     MAX_TOTAL_BYTES = 12_000_000
     IMAGE_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:-]{1,180}\Z")
 
-    def __init__(self, *, docker: str = "docker", timeout_seconds: float = 90) -> None:
+    def __init__(self, *, docker: str = "docker", timeout_seconds: float = 90,
+                 large_artifact: bool = False) -> None:
         if not docker or not isinstance(docker, str):
             raise ValueError("Comando Docker non valido")
         if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 3600:
             raise ValueError("Timeout della reference non valido")
         self.docker = docker
         self.timeout_seconds = timeout_seconds
+        if type(large_artifact) is not bool:
+            raise ValueError("Invalid reference resource profile")
+        self.large_artifact = large_artifact
         self.worker = Path(__file__).with_name("ProviderPythonReferenceWorker.py").resolve()
 
     @classmethod
@@ -95,8 +99,10 @@ class ProviderPythonReferenceRunner:
                 self.docker, "run", "--rm", "--pull=never",
                 *network_args,
                 "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--cpus=1", "--memory=1g", "--pids-limit=64", "--user=65534:65534",
-                "--tmpfs=/tmp:rw,nosuid,noexec,size=64m", "-i",
+                "--cpus=1", "--memory=2g" if self.large_artifact else "--memory=1g",
+                "--pids-limit=64", "--user=65534:65534",
+                "--tmpfs=/tmp:rw,nosuid,noexec,size=256m" if self.large_artifact
+                else "--tmpfs=/tmp:rw,nosuid,noexec,size=64m", "-i",
                 "--mount", f"type=bind,src={directory.resolve()},dst=/opt/spec2faas-source,readonly",
                 "--mount", f"type=bind,src={staged_worker},dst=/opt/spec2faas-worker.py,readonly",
                 "--workdir", "/opt/spec2faas-source", image, "python", "-I", "/opt/spec2faas-worker.py",

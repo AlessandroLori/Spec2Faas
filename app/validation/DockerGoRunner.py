@@ -53,6 +53,9 @@ class DockerGoRunner:
         self.go_modules_enabled = go_modules_enabled
         self.go_cgo_enabled = go_cgo_enabled
         self.provider_runtime = provider_runtime
+        self.large_artifact = getattr(provider_runtime, "large_artifact", False) is True
+        if self.large_artifact:
+            self.execution_timeout_seconds = max(self.execution_timeout_seconds, 180.0)
         self._harness_path = Path(__file__).with_name("GoHarness.go")
 
     def _container_command(
@@ -63,6 +66,7 @@ class DockerGoRunner:
         mount = f"type=bind,src={directory},dst=/work"
         if not writable:
             mount += ",readonly"
+        large_runtime = self.large_artifact and not writable
         command = [
             self.docker_executable, "run", "--rm", "--pull=never",
             "--name", name,
@@ -70,10 +74,12 @@ class DockerGoRunner:
               else self.provider_runtime.runtime_docker_args()),
             "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--pids-limit=64", "--memory=1g", "--memory-swap=1g",
+            "--pids-limit=64", "--memory=2g" if large_runtime else "--memory=1g",
+            "--memory-swap=2g" if large_runtime else "--memory-swap=1g",
             "--cpus=1", "--user", f"{os.getuid()}:{os.getgid()}",
             "--mount", mount, "--workdir", "/work", "--interactive",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m" if writable
+            else "/tmp:rw,nosuid,nodev,size=256m" if large_runtime
             else "/tmp:rw,nosuid,nodev,size=64m",
         ]
         if writable:

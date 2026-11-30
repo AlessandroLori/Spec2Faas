@@ -28,6 +28,16 @@ class ProviderAssetSetup:
                                     'download_directory', 'upload', 'upload_stream'})
     EXTRA_IMPORTS = frozenset({'PIL', 'sebs.utils'})
     REQUIREMENTS = ('Pillow==10.3.0', 'click==8.3.1', 'docker==7.1.0')
+    # Exact Python 3.11 requirements of the original scientific workload.
+    # Keep the old asset profile unchanged; admit this dependency set only.
+    SQUIGGLE_REQUIREMENTS = ('squiggle==0.3.1', 'numpy==2.2.6',
+                             'contourpy==1.3.2', 'pillow==10.3.0')
+
+    @classmethod
+    def uses_squiggle(cls, source) -> bool:
+        declared = {line.split('#', 1)[0].strip().lower()
+                    for line in (source.python_requirements_text or '').splitlines()}
+        return declared - {''} == set(cls.SQUIGGLE_REQUIREMENTS)
 
     @staticmethod
     def _path(value: str) -> PurePosixPath:
@@ -75,12 +85,13 @@ class ProviderAssetSetup:
                        and n.func.attr == 'download' for n in ast.walk(val)):
                 return None
             # No arbitrary libraries or provider calls are enabled by this profile.
+            extra_imports = cls.EXTRA_IMPORTS | ({"squiggle"} if cls.uses_squiggle(source) else set())
             for module in (tree, code):
                 for n in ast.walk(module):
                     names = ([a.name for a in n.names] if isinstance(n, ast.Import) else
                              [n.module or ''] if isinstance(n, ast.ImportFrom) and not n.level else [])
                     if any(name.split('.')[0] not in sys.stdlib_module_names
-                           and name not in cls.EXTRA_IMPORTS for name in names):
+                           and name not in extra_imports for name in names):
                         return None
             for n in ast.walk(code):
                 if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
@@ -88,7 +99,8 @@ class ProviderAssetSetup:
                         and n.func.attr not in cls.STORAGE_OPERATIONS):
                     return None
             declared = [line.split('#',1)[0].strip() for line in (source.python_requirements_text or '').splitlines()]
-            if any(line and line.lower() != 'pillow==10.3.0' for line in declared):
+            if (not cls.uses_squiggle(source) and
+                    any(line and line.lower() != 'pillow==10.3.0' for line in declared)):
                 return None
             return counts
         except (KeyError, SyntaxError, TypeError, ValueError, AttributeError):
@@ -103,6 +115,7 @@ class ProviderAssetSetup:
         if counts is None:
             raise UnsupportedTestFormat('provider_asset_capability_not_supported')
         self.bucket = bucket
+        self.large_artifact = self.uses_squiggle(source)
         path = self._path(source.candidate.source_path)
         if path.parts[0] != 'benchmarks' or path.parts[-2:] != ('python', 'function.py'):
             raise UnsupportedTestFormat('provider_asset_source_path_not_supported')
