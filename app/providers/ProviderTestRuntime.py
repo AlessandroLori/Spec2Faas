@@ -171,15 +171,31 @@ class ProviderTestRuntime:
             "assert m.version('squiggle') == '0.3.1'; "
             "print(inspect.getsource(inspect.getmodule(transform)), end='')"
         )
-        result = subprocess.run([self.docker, "run", "--rm", "--pull=never",
-                                 "--network=none", "--read-only", "--cap-drop=ALL",
-                                 "--security-opt=no-new-privileges", "--user=65534:65534",
-                                 "--memory=256m", "--pids-limit=32", self._image_id,
-                                 "python", "-I", "-c", script],
-                                capture_output=True, text=True, timeout=60, check=False)
+        # This is source inspection, not benchmark execution. Native numerical
+        # libraries imported by Squiggle may otherwise create a thread pool based
+        # on the host CPU count, exceeding the sandbox PID budget on large hosts.
+        command = [self.docker, "run", "--rm", "--pull=never",
+                   "--network=none", "--read-only", "--cap-drop=ALL",
+                   "--security-opt=no-new-privileges", "--user=65534:65534",
+                   "--memory=256m", "--pids-limit=32",
+                   "--env=OPENBLAS_NUM_THREADS=1", "--env=OMP_NUM_THREADS=1",
+                   "--env=MKL_NUM_THREADS=1", "--env=BLIS_NUM_THREADS=1",
+                   self._image_id, "python", "-I", "-c", script]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ProviderTestError(f"Lettura sorgente Squiggle non eseguibile: {exc}") from exc
         if result.returncode or not 0 < len(result.stdout) <= 16000:
-            raise ProviderTestError("Sorgente della dipendenza Squiggle non disponibile: "
-                                    + result.stderr[-600:])
+            # Preserve both the beginning (native-library diagnostics) and the
+            # final traceback instead of exposing only its last 600 characters.
+            diagnostic = result.stderr.strip()
+            if len(diagnostic) > 8000:
+                diagnostic = diagnostic[:4000] + "\n[...omesso...]\n" + diagnostic[-4000:]
+            raise ProviderTestError(
+                "Sorgente della dipendenza Squiggle non disponibile: "
+                f"exit_code={result.returncode}, source_chars={len(result.stdout)}; "
+                f"stderr={diagnostic or '(vuoto)'}")
         try:
             parsed = ast.parse(result.stdout)
         except SyntaxError as exc:
