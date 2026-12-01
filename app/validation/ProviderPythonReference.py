@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping
 
 from app.providers.ProviderEnvironment import ProviderEnvironment, ProviderEnvironmentError
+from app.providers.ProviderRuntimeProfile import ProviderRuntimeProfile, STANDARD
 
 
 class ProviderReferenceError(RuntimeError):
@@ -31,21 +32,22 @@ class ProviderPythonReferenceRunner:
     MAX_TOTAL_BYTES = 12_000_000
     IMAGE_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:-]{1,180}\Z")
 
-    def __init__(self, *, docker: str = "docker", timeout_seconds: float = 90,
-                 large_artifact: bool = False) -> None:
+    def __init__(self, *, docker: str = "docker", timeout_seconds: float | None = None,
+                 profile: ProviderRuntimeProfile = STANDARD) -> None:
         if not docker or not isinstance(docker, str):
             raise ValueError("Comando Docker non valido")
+        if not isinstance(profile, ProviderRuntimeProfile):
+            raise ValueError("Invalid reference resource profile")
+        timeout_seconds = profile.python_timeout_seconds if timeout_seconds is None else timeout_seconds
         if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 3600:
             raise ValueError("Timeout della reference non valido")
         self.docker = docker
         self.timeout_seconds = timeout_seconds
-        if type(large_artifact) is not bool:
-            raise ValueError("Invalid reference resource profile")
-        self.large_artifact = large_artifact
+        self.profile = profile
         self.worker = Path(__file__).with_name("ProviderPythonReferenceWorker.py").resolve()
 
     @classmethod
-    def _safe_files(cls, files: Mapping[str, bytes], *, asset_mode: bool = False) -> None:
+    def _safe_files(cls, files: Mapping[str, bytes], *, asset_mode: bool = False, profile: ProviderRuntimeProfile = STANDARD) -> None:
         if not files or len(files) > (140 if asset_mode else 64):
             raise ValueError("Elenco dei file Python non valido")
         size = 0
@@ -53,10 +55,10 @@ class ProviderPythonReferenceRunner:
             path = PurePosixPath(name)
             if (type(name) is not str or path.is_absolute() or not path.parts
                     or ".." in path.parts or any(not p or p.startswith(".") for p in path.parts)
-                    or type(value) is not bytes or len(value) > cls.MAX_FILE_BYTES):
+                    or type(value) is not bytes or len(value) > profile.asset_file_limit):
                 raise ValueError(f"File della reference non ammesso: {name!r}")
             size += len(value)
-        if size > (66_000_000 if asset_mode else cls.MAX_TOTAL_BYTES):
+        if size > (profile.staged_asset_total_limit if asset_mode else cls.MAX_TOTAL_BYTES):
             raise ValueError("Dimensione complessiva della reference eccessiva")
 
     def run(self, *, session: ProviderEnvironment, image: str,
@@ -68,7 +70,7 @@ class ProviderPythonReferenceRunner:
 
     def plan(self, *, image: str, files: Mapping[str, bytes], payload: dict) -> dict:
         """Original generator, no cloud connection and no host callbacks."""
-        if not isinstance(payload, dict) or payload.get("mode") != "plan" or "asset_manifest" not in payload:
+        if not isinstance(payload, dict) or payload.get("mode") != "plan" or ("asset_manifest" not in payload and not payload.get("nosql_plan")):
             raise ValueError("Invalid asset planning protocol")
         return self._run(network_args=["--network=none"], image=image, files=files, payload=payload)
 
@@ -77,7 +79,7 @@ class ProviderPythonReferenceRunner:
             raise ValueError("Immagine Docker Python non valida")
         if not isinstance(payload, dict):
             raise ValueError("Payload reference non valido")
-        self._safe_files(files, asset_mode="asset_manifest" in payload)
+        self._safe_files(files, asset_mode="asset_manifest" in payload, profile=self.profile)
         if not self.worker.is_file():
             raise ProviderReferenceError("Worker Python provider mancante")
         with tempfile.TemporaryDirectory(prefix="spec2faas_provider_reference_") as temp:
@@ -95,14 +97,18 @@ class ProviderPythonReferenceRunner:
                 destination.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
                 destination.write_bytes(content)
                 destination.chmod(0o644)
+            for relative, target in self.profile.python_symlinks:
+                executable = directory / relative
+                executable.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+                executable.symlink_to(target)
             command = [
                 self.docker, "run", "--rm", "--pull=never",
                 *network_args,
                 "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                "--cpus=1", "--memory=2g" if self.large_artifact else "--memory=1g",
-                "--pids-limit=64", "--user=65534:65534",
-                "--tmpfs=/tmp:rw,nosuid,noexec,size=256m" if self.large_artifact
-                else "--tmpfs=/tmp:rw,nosuid,noexec,size=64m", "-i",
+                "--cpus=1", f"--memory={self.profile.docker_memory}",
+                f"--pids-limit={self.profile.pids_limit}", "--user=65534:65534",
+                *["--env=" + env for env in self.profile.environment],
+                f"--tmpfs=/tmp:rw,nosuid,noexec,size={self.profile.tmpfs_mib}m", "-i",
                 "--mount", f"type=bind,src={directory.resolve()},dst=/opt/spec2faas-source,readonly",
                 "--mount", f"type=bind,src={staged_worker},dst=/opt/spec2faas-worker.py,readonly",
                 "--workdir", "/opt/spec2faas-source", image, "python", "-I", "/opt/spec2faas-worker.py",

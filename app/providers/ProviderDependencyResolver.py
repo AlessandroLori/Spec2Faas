@@ -210,10 +210,15 @@ class ProviderDependencyResolver:
                 reason = "provider_original_test_setup_not_supported"
             if not supported:
                 from app.providers.ProviderAssetSetup import ProviderAssetSetup
-                if ProviderAssetSetup.capability(source) is not None:
+                from app.providers.ProviderStateSetup import S3StateSetup
+                if S3StateSetup.asset_capability(source) is not None:
                     supported = ProviderAssetSetup.archive_path(self.repository).is_file()
                     reason = ("provider_catalogued_asset_setup" if supported else
                               "provider_asset_archive_missing")
+        if provider == "aws" and services == wrapper_services == {"dynamodb"}:
+            from app.providers.ProviderStateSetup import NoSqlStateSetup
+            supported = NoSqlStateSetup.capability(source)
+            reason = "provider_original_nosql_setup" if supported else "provider_original_test_setup_not_supported"
         policy = "sebs_multicloud_prefer_aws" if wrapper_services else None
         return ProviderDependency(provider, known, "supported" if supported else "unsupported",
                                   reason, tuple(sorted(evidence)), requirements, policy)

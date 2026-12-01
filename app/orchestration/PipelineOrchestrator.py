@@ -611,7 +611,7 @@ class PipelineOrchestrator:
                             or sdk_environment.get("build_image_id") != reference_provenance["go_sdk_image_id"]
                             or sdk_environment.get("helper_sha256") != provider_runtime.go_sdk.helper_sha256
                             or sdk_environment.get("helper_sha256") != reference_provenance.get("go_sdk_helper_sha256")
-                            or sdk_environment.get("sdk_module") != reference_provenance.get("go_sdk_s3_module")):
+                            or sdk_environment.get("sdk_module") != reference_provenance.get("go_sdk_module", reference_provenance.get("go_sdk_s3_module"))):
                         raise RuntimeError("Ambiente SDK Go non attestato dal percorso provider")
                     report["provider"] = {"status": "validated", **reference_provenance,
                                           "automatic_detection": True, "profiling_supported": False}

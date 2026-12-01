@@ -9,9 +9,10 @@ import subprocess
 import tempfile
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from app.providers.ProviderGoSdk import ProviderGoSdk
+from app.providers.ProviderRuntimeProfile import ProviderRuntimeProfile, STANDARD
 from .ExecutionModels import CaseExecution, ExecutionResult
 from .HumanevalCases import PreparedSuite
 
@@ -53,9 +54,13 @@ class DockerGoRunner:
         self.go_modules_enabled = go_modules_enabled
         self.go_cgo_enabled = go_cgo_enabled
         self.provider_runtime = provider_runtime
-        self.large_artifact = getattr(provider_runtime, "large_artifact", False) is True
-        if self.large_artifact:
-            self.execution_timeout_seconds = max(self.execution_timeout_seconds, 180.0)
+        profile = getattr(provider_runtime, "profile", STANDARD)
+        self.profile = profile if isinstance(profile, ProviderRuntimeProfile) else STANDARD
+        image = getattr(provider_runtime, "go_runtime_image", None)
+        if isinstance(image, str) and image:
+            self.runtime_image = image
+        if self.profile is not STANDARD and self.profile.go_timeout_seconds != STANDARD.go_timeout_seconds:
+            self.execution_timeout_seconds = max(self.execution_timeout_seconds, self.profile.go_timeout_seconds)
         self._harness_path = Path(__file__).with_name("GoHarness.go")
 
     def _container_command(
@@ -66,7 +71,7 @@ class DockerGoRunner:
         mount = f"type=bind,src={directory},dst=/work"
         if not writable:
             mount += ",readonly"
-        large_runtime = self.large_artifact and not writable
+        profile = STANDARD if writable else self.profile
         command = [
             self.docker_executable, "run", "--rm", "--pull=never",
             "--name", name,
@@ -74,14 +79,15 @@ class DockerGoRunner:
               else self.provider_runtime.runtime_docker_args()),
             "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--pids-limit=64", "--memory=2g" if large_runtime else "--memory=1g",
-            "--memory-swap=2g" if large_runtime else "--memory-swap=1g",
+            f"--pids-limit={profile.pids_limit}", f"--memory={profile.docker_memory}",
+            f"--memory-swap={profile.docker_memory}",
             "--cpus=1", "--user", f"{os.getuid()}:{os.getgid()}",
             "--mount", mount, "--workdir", "/work", "--interactive",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m" if writable
-            else "/tmp:rw,nosuid,nodev,size=256m" if large_runtime
-            else "/tmp:rw,nosuid,nodev,size=64m",
+            else f"/tmp:rw,nosuid,nodev,size={profile.tmpfs_mib}m",
         ]
+        if not writable:
+            command += ["--env=" + env for env in profile.environment]
         if writable:
             command += [
                 "--env", "GOCACHE=/tmp/gocache",
@@ -245,7 +251,21 @@ class DockerGoRunner:
             (directory / "function.go").write_text(code, encoding="utf-8")
             (directory / "harness.go").write_text(harness, encoding="utf-8")
             if sdk is not None:
-                (directory / "provider_s3.go").write_bytes(sdk.helper.read_bytes())
+                (directory / ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")).write_bytes(sdk.helper.read_bytes())
+            auxiliary = getattr(self.provider_runtime, 'go_auxiliary_files', {})
+            for name, data in (auxiliary.items() if isinstance(auxiliary, dict) else ()):
+                if type(name) is not str or '\x00' in name:
+                    raise ValueError('Invalid auxiliary path')
+                relative = PurePosixPath(name)
+                if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
+                        or any(p.startswith('.') for p in relative.parts) or '\\' in name):
+                    raise ValueError('Invalid auxiliary path')
+                target = directory / relative
+                if target.exists() or type(data) is not bytes:
+                    raise ValueError('Invalid auxiliary file')
+                target.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(0o644)
 
             build_name = "redataset-build-" + uuid.uuid4().hex
             compile_cmd = self._container_command(
@@ -253,7 +273,7 @@ class DockerGoRunner:
                 writable=True, program=(
                     ["go", "-C", "/opt/spec2faas", "build", "-mod=vendor", "-trimpath",
                      "-o", "/work/function_runner", "/work/function.go", "/work/harness.go",
-                     *(["/work/provider_s3.go"] if sdk is not None else [])]
+                     *(["/work/" + ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")] if sdk is not None else [])]
                     if self.go_modules_enabled else
                     ["go", "build", "-trimpath", "-o", "/work/function_runner",
                      "function.go", "harness.go"]),

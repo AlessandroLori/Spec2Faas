@@ -23,11 +23,22 @@ class ProviderGoSdk:
     S3_MODULE = "github.com/aws/aws-sdk-go-v2/service/s3"
     BUILD_IMAGE = "spec2faas-go-sdk-aws-s3:go125-s3-v1.113.2"
 
-    def __init__(self, *, docker: str = "docker"):
+    DYNAMODB_VERSION = "v1.74.3"
+    DYNAMODB_MODULE = "github.com/aws/aws-sdk-go-v2/service/dynamodb"
+    ATTRIBUTEVALUE_MODULE = "github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+    ATTRIBUTEVALUE_VERSION = "v1.21.7"
+
+    def __init__(self, *, docker: str = "docker", service: str = "s3"):
         self.docker = docker
-        self.helper = Path(__file__).with_name("go") / "ProviderS3Support.go"
+        if service not in ("s3", "dynamodb"):
+            raise ValueError("Unsupported Go SDK service")
+        self.service = service
+        self.sdk_module = (self.S3_MODULE + "@" + self.S3_VERSION if service == "s3" else
+                           self.DYNAMODB_MODULE + "@" + self.DYNAMODB_VERSION)
+        self.helper = Path(__file__).with_name("go") / ("ProviderS3Support.go" if service == "s3" else "ProviderDynamoDBSupport.go")
         self.helper_sha256 = hashlib.sha256(self.helper.read_bytes()).hexdigest()
-        self.image = self.BUILD_IMAGE + "-" + self.helper_sha256[:12]
+        base = self.BUILD_IMAGE if service == "s3" else "spec2faas-go-sdk-aws-dynamodb:go125-dynamodb-" + self.DYNAMODB_VERSION + "-av-" + self.ATTRIBUTEVALUE_VERSION
+        self.image = base + "-" + self.helper_sha256[:12]
         self.image_id: str | None = None
 
     def _docker(self, args: list[str], *, timeout: float):
@@ -55,13 +66,15 @@ class ProviderGoSdk:
             return existing
         with tempfile.TemporaryDirectory(prefix="spec2faas_go_sdk_") as tmp:
             folder = Path(tmp)
-            shutil.copyfile(self.helper, folder / "ProviderS3Support.go")
+            shutil.copyfile(self.helper, folder / self.helper.name)
             dockerfile = (
                 "FROM golang:1.25-alpine\n"
                 "WORKDIR /opt/spec2faas\n"
-                "COPY ProviderS3Support.go ./\n"
+                f"COPY {self.helper.name} ./\n"
                 "RUN go mod init spec2faas.local/workload "
-                f"&& go get {self.S3_MODULE}@{self.S3_VERSION} "
+                f"&& go get {self.sdk_module} "
+                + (f"{self.ATTRIBUTEVALUE_MODULE}@{self.ATTRIBUTEVALUE_VERSION} " if self.service == "dynamodb" else "")
+                +
                 "&& go mod tidy && go mod vendor\n"
             )
             (folder / "Dockerfile").write_text(dockerfile, encoding="utf-8")
@@ -77,8 +90,22 @@ class ProviderGoSdk:
         self.image_id = image_id
         return image_id
 
-    def prompt_context(self, *, original_wrapper: str, asset_workload: bool = False) -> str:
+    def prompt_context(self, *, original_wrapper: str, asset_workload: bool = False, output_object: bool = True) -> str:
         """Extra contract for provider candidates only; no baseline prompt changes."""
+        if self.service == "dynamodb":
+            return (
+                "AWS/DYNAMODB PROVIDER CONTRACT (this task only):\n"
+                "Use the real isolated Floci database via the official AWS SDK helpers compiled into package main.\n"
+                "  providerDynamoInsert(table, pkName, pkValue, skName, skValue string, data map[string]interface{}) error\n"
+                "  providerDynamoGet(table, pkName, pkValue, skName, skValue string) (map[string]interface{}, error)\n"
+                "  providerDynamoQuery(table, pkName, pkValue string) ([]map[string]interface{}, error)\n"
+                "Use original logical table names; helpers resolve the isolated physical names. "
+                "Get returns the complete item including keys; numeric attributes decode as float64. "
+                "Check every error. Implement all application logic, routing, aggregation and JSON output in Go. "
+                "Do not hardcode expected records or bypass the actual database. "
+                "No helper redeclarations, external module imports or func main(). "
+                "Use one JSON event argument and exactly one JSON-serializable result.\n"
+                "<python_nosql_wrapper>\n" + original_wrapper + "\n</python_nosql_wrapper>\n")
         if asset_workload:
             return (
                 "AWS/S3 PROVIDER CONTRACT (asset workload; this task only):\n"
@@ -104,9 +131,10 @@ class ProviderGoSdk:
                 "another key after uploading. For upload, use the key returned by providerS3UploadFile.\n"
                 "Read seeded input objects using the event input prefix. Use path.Join for S3 keys "
                 "and retain full object keys in directory downloads when the wrapper does. "
-                "Upload the computed result under the event output prefix and return its actual bucket and key. "
-                "The original validator reads that object.\n"
-                "Implement all application computation using the Go standard library and your own "
+                + ("Upload the computed result under the event output prefix and return its actual bucket and key. "
+                   "The original validator reads that object.\n" if output_object else
+                   "This workload reads objects only; it has no output bucket. Return the original result and measurement structure.\n")
+                + "Implement all application computation using the Go standard library and your own "
                 "auxiliary functions. Do not skip computation, upload unchanged input instead of "
                 "the required transformation, or invent provider helpers for application logic. "
                 "Do not add external module imports; the offline image vendors the provider SDK only. "

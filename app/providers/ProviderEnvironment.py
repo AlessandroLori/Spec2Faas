@@ -115,6 +115,10 @@ class ProviderEnvironment:
                 "AWS_EC2_METADATA_DISABLED": "true",
                 "NO_PROXY": self.spec.alias + ",localhost,127.0.0.1",
             }
+            tables = getattr(self, "nosql_tables", {})
+            if tables:
+                variables["AWS_ENDPOINT_URL_DYNAMODB"] = self.container_endpoint
+                variables.update({"NOSQL_STORAGE_TABLE_" + name: table for name, table in tables.items()})
             for name, value in variables.items():
                 args.extend(["--env", f"{name}={value}"])
         return args

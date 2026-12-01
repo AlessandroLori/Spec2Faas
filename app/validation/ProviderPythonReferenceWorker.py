@@ -62,6 +62,24 @@ def _asset_plan(generator, payload):
     return event, sorted(uploads, key=lambda item:(item['bucket_index'],item['key'],item['asset']))
 
 
+def _nosql_plan(generator, payload):
+    schema = generator.allocate_nosql()
+    items = []
+    def record(benchmark, table, data, primary, secondary):
+        if (benchmark != payload['nosql_benchmark'] or table not in schema
+                or len(items) >= 128 or type(data) is not dict
+                or primary[0] != schema[table]['primary_key']
+                or secondary[0] != schema[table]['secondary_key']):
+            raise ValueError('Unexpected original NoSQL upload')
+        item = dict(data)
+        item[primary[0]], item[secondary[0]] = primary[1], secondary[1]
+        items.append({'table':table,'item':item})
+    def reject(*args, **kwargs):
+        raise ValueError('S3 not supported by NoSQL planner')
+    event = generator.generate_input(None, 'test', None, [], [], reject, record)
+    return {'status':'planned','checked_cases':0,'schema':schema,'items':items,'event':event}
+
+
 def _run(payload: dict) -> dict:
     if not isinstance(payload, dict) or payload.get("protocol") != "sebs_provider_reference_v1":
         raise ValueError("Protocollo della reference provider non supportato")
@@ -75,7 +93,14 @@ def _run(payload: dict) -> dict:
     generator = importlib.import_module("benchmark_input")
     mode = payload.get("mode", "reference")
     data_dir = None
-    if "asset_manifest" in payload:
+    if payload.get("nosql_plan"):
+        if mode == "plan":
+            with open(os.devnull, "w", encoding="utf-8") as sink:
+                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    return _nosql_plan(generator, payload)
+        # UUIDs are generated exactly once, in the original isolated planner.
+        event = payload["expected_event"]
+    elif "asset_manifest" in payload:
         data_dir = str(SOURCE_ROOT / payload["asset_data_dir"])
         with open(os.devnull, "w", encoding="utf-8") as sink:
             with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
@@ -99,11 +124,17 @@ def _run(payload: dict) -> dict:
         handler_module = importlib.import_module(payload["handler_module"])
         handler = getattr(handler_module, payload["entry_point"])
     storage_module = importlib.import_module(payload["storage_module"])
-    storage = getattr(storage_module, "storage").get_instance()
+    nosql_mode = payload.get("nosql_plan", False)
+    storage = getattr(storage_module, "nosql" if nosql_mode else "storage").get_instance()
+    if nosql_mode:
+        local = os.environ.get("AWS_ENDPOINT_URL_DYNAMODB")
+        actual = storage.client.meta.client.meta.endpoint_url
+        if not local or actual.rstrip("/") != local.rstrip("/"):
+            raise ValueError("Endpoint DynamoDB del wrapper non emulato")
     # Fallire esplicitamente se un wrapper boto3 non viene indirizzato a Floci.
     # L'isolamento di rete impedirebbe comunque l'accesso ad AWS, ma il
     # controllo rende diagnosticabile una configurazione SDK errata.
-    local_s3 = os.environ.get("AWS_ENDPOINT_URL_S3")
+    local_s3 = None if nosql_mode else os.environ.get("AWS_ENDPOINT_URL_S3")
     client = getattr(storage, "client", None)
     if local_s3 and client is not None and hasattr(client, "meta"):
         actual_endpoint = getattr(client.meta, "endpoint_url", "")
@@ -147,7 +178,8 @@ def _run(payload: dict) -> dict:
                     raise TypeError("Output Go da validare non valido")
             # Il validatore usa il client storage ORIGINALE, non None.
             # Il parametro language riproduce l'oracolo Python originale.
-            if data_dir is not None:
+            key = None
+            if data_dir is not None and payload["asset_bindings"]["output_buckets"]:
                 # Do not let a pre-seeded input masquerade as the output.
                 result = output.get("result") if isinstance(output, dict) else None
                 key = result.get("key") if isinstance(result, dict) else None
@@ -172,7 +204,7 @@ def _run(payload: dict) -> dict:
                 code = error.get("Code") if isinstance(error, dict) else None
                 if mode == "validate" and code in ("NoSuchKey", "404", "NotFound"):
                     message = "Oggetto richiesto dal Go assente nello storage S3"
-                    if data_dir is not None:
+                    if key is not None:
                         message += (
                             f": bucket={event['bucket']['bucket']!r}, key={key!r}. "
                             "The returned key must be the exact key used for a successful upload."
@@ -183,6 +215,8 @@ def _run(payload: dict) -> dict:
     if feedback is not None:
         return {"status": "failed", "checked_cases": 0,
                 "error_type": "OriginalSeBSValidator", "error_message": str(feedback)[:500]}
+    if nosql_mode:
+        return {"status":"passed","checked_cases":1,"storage_checked":True}
     if not isinstance(output, dict) or not isinstance(output.get("result"), dict):
         raise TypeError("Output della reference non JSON")
     result = output["result"]
