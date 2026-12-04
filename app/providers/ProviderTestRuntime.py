@@ -88,6 +88,7 @@ class ProviderTestRuntime:
         self.native_runtime: ProviderNativeRuntime | None = None
         self._library_source: str | None = None
         self.bindings = self.state_setup.bindings
+        self.persistent_s3 = False
         self.session: ProviderEnvironment | None = None
         self.http_proxy: ProviderHttpFixture | None = None
         self.reference_runner = ProviderPythonReferenceRunner(docker=docker, profile=self.profile)
@@ -187,7 +188,7 @@ class ProviderTestRuntime:
                 raise ProviderTestError("Fixture fornita, ma il test non dichiara URL e checksum")
             if self._image_id is None:
                 self._image_id = self._ensure_image()
-            self.session = ProviderEnvironment(provider=self.provider, docker=self.docker)
+            self.session = ProviderEnvironment(provider=self.provider, docker=self.docker, persistent_s3=self.persistent_s3)
             self.session.start()
             self.state_setup.attach(self.session)
             if self.fixture is not None:
@@ -197,18 +198,37 @@ class ProviderTestRuntime:
                                                        docker=self.docker)
                 self.http_proxy.start()
             return self
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
             raise
 
     def __exit__(self, exc_type, exc, tb):
-        if self.http_proxy:
-            self.http_proxy.close()
-            self.http_proxy = None
-        self.state_setup.close()
-        if self.session:
-            self.session.close()
-            self.session = None
+        errors = []
+        try:
+            if self.http_proxy:
+                self.http_proxy.close()
+                self.http_proxy = None
+        except Exception as error:
+            errors.append(error)
+        try:
+            if self.persistent_s3:
+                self.state_setup.discard_session()
+            else:
+                self.state_setup.close()
+        except Exception as error:
+            errors.append(error)
+        try:
+            if self.session:
+                self.session.close()
+                self.session = None
+        except Exception as error:
+            errors.append(error)
+        if errors:
+            message = "Provider cleanup incomplete: " + "; ".join(str(e) for e in errors)
+            if exc is not None:
+                exc.add_note(message)
+            else:
+                raise ProviderTestError(message)
 
     @property
     def client(self):
@@ -263,6 +283,25 @@ class ProviderTestRuntime:
     def before_go_execution(self):
         self.reset_inputs()
 
+    def validate_output(self, output: dict) -> dict:
+        """Apply the existing original oracle to an output in the live provider state.
+
+        Does not run the handler again or reset the state. Shared with profiling.
+        """
+        if not self.session or not isinstance(output, dict):
+            raise ProviderTestError("Sessione/output non valido per validazione provider")
+        answer = self.reference_runner.run(
+            session=self.session, image=self.reference_execution_image, files=self.files,
+            payload=self._payload(mode="validate", output=output),
+        )
+        if answer["status"] == "setup_error":
+            raise ProviderTestError("Errore infrastrutturale del validatore provider: "
+                                    + str(answer.get("error_message")))
+        if answer["status"] == "passed" and (answer.get("storage_checked") is not True
+                                              or answer.get("checked_cases") != 1):
+            raise ProviderTestError("Output dichiarato valido senza controllo del provider")
+        return answer
+
     def validate_go(self, suite, execution) -> ComparisonResult:
         if suite.comparator != self.COMPARATOR or suite.candidate_id != execution.candidate_id or suite.test_sha256 != execution.test_sha256:
             raise ValueError("Validazione Go con suite provider non coerente")
@@ -275,16 +314,7 @@ class ProviderTestRuntime:
             if case.status != "returned" or not isinstance(case.value, dict):
                 return ComparisonResult(suite.candidate_id, "execution_error", len(suite.cases), 0,
                                         case.case_id, case.error_message or "Output Go non valido")
-            answer = self.reference_runner.run(
-                session=self.session, image=self.reference_execution_image, files=self.files,
-                payload=self._payload(mode="validate", output=case.value),
-            )
-            if answer["status"] == "setup_error":
-                raise ProviderTestError("Errore infrastrutturale del validatore provider: "
-                                        + str(answer.get("error_message")))
-            if answer["status"] == "passed" and (answer.get("storage_checked") is not True
-                                                  or answer.get("checked_cases") != 1):
-                raise ProviderTestError("Go dichiarato valido senza controllo del provider")
+            answer = self.validate_output(case.value)
             if answer["status"] != "passed":
                 return ComparisonResult(suite.candidate_id, "failed", len(suite.cases), 0,
                                         case.case_id, answer.get("error_message") or
@@ -327,8 +357,95 @@ class ProviderTestRuntime:
             "sdk_module": self.go_sdk.sdk_module,
         }
 
+    def _verify_reuse_identity(self, previous: dict, local: dict, *, code_sha256: str) -> str:
+        """Check stable validation inputs, not machine-specific Docker IDs or random names.
+
+        The old report is an attestation, not a substitute for local execution.
+        Every non-volatile provenance field must match; legacy S3 reports used
+        go_sdk_s3_module instead of the service-neutral field.
+        """
+        old = previous.get("provider_validation")
+        if not isinstance(old, dict):
+            raise ProviderTestError("Attestazione provider originale assente")
+        original = dict(old)
+        original.setdefault("go_sdk_module", original.get("go_sdk_s3_module"))
+        for key in ("emulator_image_id", "reference_image_id", "go_sdk_image_id"):
+            if not isinstance(original.get(key), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", original[key]):
+                raise ProviderTestError("Identita immagine originale assente: " + key)
+        if original.get("state_reset_between_candidates") is not True:
+            raise ProviderTestError("Ripristino originale non attestato")
+        env = (previous.get("environment") or {}).get("go") or {}
+        expected = {"status": "completed", "type": "provider_go_sdk",
+                    "code_sha256": code_sha256, "test_sha256": self.suite.test_sha256,
+                    "build_image_id": original["go_sdk_image_id"],
+                    "helper_sha256": original.get("go_sdk_helper_sha256"),
+                    "sdk_module": original["go_sdk_module"], "go_modules_enabled": True}
+        if any(env.get(k) != v for k, v in expected.items()):
+            raise ProviderTestError("Ambiente Go originale non corrispondente alla revisione validata")
+        # UUIDs, physical resource names, and per-machine image/build identities
+        # are recorded separately. Native binary may be rebuilt from the same
+        # attested source and libraries; its new hash is retained in local.
+        volatile = {"emulator_image_id", "reference_image_id", "go_sdk_image_id",
+                    "case_event_sha256", "nosql_plan_sha256", "nosql_tables",
+                    "nosql_seed_plan", "video_go_image_id", "torch_go_image_id",
+                    "torch_native_binary_sha256", "s3_storage_mode"}
+        helper_compatibility = self.go_sdk.reuse_helper_compatibility(original.get("go_sdk_helper_sha256"))
+        if helper_compatibility == "audited_additive_s3_listing":
+            original["go_sdk_helper_sha256"] = local["go_sdk_helper_sha256"]
+        for key in sorted((set(local) | set(original)) - volatile):
+            if key not in local or key not in original or local[key] != original[key]:
+                raise ProviderTestError("Identita provider non corrispondente: " + key)
+        return helper_compatibility
+
+    def revalidate_reuse(self, source, suite, go_path: Path, entry: str,
+                         previous: dict) -> tuple[dict, dict, dict]:
+        """Re-execute the exact validated Go revision with the original SeBS oracle.
+
+        Caller owns the active provider session; no agents or LLM preparation.
+        Both languages receive the same newly generated local event and reset state.
+        """
+        from app.validation.DockerGoRunner import DockerGoRunner
+
+        if not self.session or suite != self.suite or entry != suite.entry_point:
+            raise ProviderTestError("Sessione/suite provider non coerente per reuse")
+        raw = go_path.read_bytes()
+        code_sha256 = hashlib.sha256(raw).hexdigest()
+        runner = DockerGoRunner(enabled=True, provider_runtime=self, docker_executable=self.docker)
+        problem = runner.preflight()
+        if problem:
+            raise ProviderTestError("Docker/SDK per la rivalidazione non disponibile: " + problem)
+        local = self.provenance()
+        helper_compatibility = self._verify_reuse_identity(previous, local, code_sha256=code_sha256)
+        reference = self.verify(source, suite)
+        if (not reference.passed or reference.checked_cases != len(suite.cases)
+                or reference.candidate_id != suite.candidate_id
+                or reference.source_sha256 != suite.source_sha256
+                or reference.test_sha256 != suite.test_sha256):
+            raise ProviderTestError("La baseline Python provider non supera la suite originale: "
+                                    + str(reference.error_message or reference.status))
+        # DockerGoRunner resets provider state immediately before execution.
+        execution = runner.run(raw.decode("utf-8"), entry_point=entry, suite=suite)
+        if (not execution.completed or execution.code_sha256 != code_sha256
+                or execution.test_sha256 != suite.test_sha256
+                or execution.candidate_id != suite.candidate_id):
+            raise ProviderTestError("Rivalidazione Go provider incompleta: "
+                                    + str(execution.error_message or execution.status))
+        comparison = self.validate_go(suite, execution)
+        if not comparison.passed or comparison.passed_cases != len(suite.cases):
+            raise ProviderTestError("La traduzione provider riutilizzata non supera il validatore originale: "
+                                    + str(comparison.error_message or comparison.status))
+        go_environment = self.validated_go_environment(execution, comparison, runner=runner)
+        if hashlib.sha256(go_path.read_bytes()).hexdigest() != code_sha256:
+            raise ProviderTestError("Codice Go modificato durante la rivalidazione")
+        return ({"status": "passed", "python_cases": reference.checked_cases,
+                 "go_cases": comparison.passed_cases, "test_sha256": suite.test_sha256,
+                 "go_sha256": code_sha256, "method": "original_provider_oracle",
+                 "llm_calls": 0, "helper_compatibility": helper_compatibility},
+                self.provenance(), go_environment)
+
     def provenance(self) -> dict:
-        return {"provider": self.provider, "service": self.service, "emulator_image_id":
+        return {"provider": self.provider, "service": self.service,
+                **({"s3_storage_mode": "persistent"} if self.persistent_s3 else {}), "emulator_image_id":
                 self.session.image_id if self.session else None,
                 "reference_image_id": self._image_id,
                 "wrapper_sha256": self.wrapper_sha256,

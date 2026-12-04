@@ -44,6 +44,11 @@ class ProviderStateSetup:
     def prompt_options(self):
         return {"asset_workload": False}
 
+    def profiling_inventory(self):
+        # NoSQL uses the original read-only test in the admitted campaign;
+        # cgroup observations remain mandatory, without invented item sizes.
+        return None
+
 
 
 class NoSqlStateSetup(ProviderStateSetup):
@@ -390,6 +395,7 @@ class S3StateSetup(ProviderStateSetup):
     def attach(self, session):
         self.client = s3_client(session.host_endpoint)
         self.client.create_bucket(Bucket=self.bucket)
+        self.persistent_s3 = getattr(session, "persistent_s3", False)
 
     def clear(self):
         if self.client is None:
@@ -401,9 +407,48 @@ class S3StateSetup(ProviderStateSetup):
                 if page.get("KeyCount", 0) or page.get("IsTruncated"):
                     raise ProviderTestError("Ripristino S3 non riuscito")
                 return
-            for item in contents:
-                self.client.delete_object(Bucket=self.bucket, Key=item["Key"])
+            if getattr(self, "persistent_s3", False):
+                # S3 DeleteObjects accepts up to 1000 keys. Inspect every error;
+                # never reset by touching the emulator's on-disk files directly.
+                answer = self.client.delete_objects(Bucket=self.bucket,
+                    Delete={"Objects": [{"Key": item["Key"]} for item in contents], "Quiet": True})
+                if answer.get("Errors"):
+                    raise ProviderTestError("Ripristino S3 bulk delete fallito: " + str(answer["Errors"])[:500])
+            else:
+                for item in contents:
+                    self.client.delete_object(Bucket=self.bucket, Key=item["Key"])
         raise ProviderTestError("Ripristino S3 non riuscito: limite pagine")
+
+    def profiling_inventory(self):
+        """Bounded listing of actual logical storage outside measured windows."""
+        if self.client is None:
+            raise ProviderTestError("Floci non avviato")
+        count = size = 0
+        token = None
+        for _ in range(100):
+            page = self.client.list_objects_v2(Bucket=self.bucket,
+                **({"ContinuationToken": token} if token else {}))
+            for item in page.get("Contents", []):
+                n = item.get("Size")
+                if type(n) is not int or n < 0:
+                    raise ProviderTestError("Invalid storage inventory")
+                count += 1
+                size += n
+            if not page.get("IsTruncated"):
+                return {"objects": count, "bytes": size}
+            next_token = page.get("NextContinuationToken")
+            if not next_token or next_token == token:
+                raise ProviderTestError("Invalid storage pagination")
+            token = next_token
+        raise ProviderTestError("Storage inventory exceeded page limit")
+
+    def discard_session(self):
+        """The owner deletes the entire private volume after stopping Floci."""
+        if self.client is not None:
+            try:
+                self.client.close()
+            finally:
+                self.client = None
 
     def close(self):
         if self.client is not None:

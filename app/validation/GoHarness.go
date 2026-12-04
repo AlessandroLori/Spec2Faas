@@ -160,7 +160,12 @@ func main() {
             fmt.Fprintln(os.Stderr, "input JSON non valido:", err)
             os.Exit(2)
         }
-        if err := encoder.Encode(invoke(req)); err != nil {
+        resp := invoke(req)
+        if os.Getenv("SPEC2FAAS_PROFILE_STRICT_STREAM") == "1" && resp.Error != "" {
+            fmt.Fprintln(os.Stderr, "Profiling: funzione Go fallita:", resp.Error)
+            os.Exit(2)
+        }
+        if err := encoder.Encode(resp); err != nil {
             fmt.Fprintln(os.Stderr, "output JSON non valido:", err)
             os.Exit(2)
         }

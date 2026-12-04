@@ -4,12 +4,14 @@ import hashlib
 import json
 import math
 import statistics
+import sys
 import tempfile
 import time
 import urllib.request
 import uuid
 from pathlib import Path
 
+from app.profiling.ProfilingWorkload import StandaloneWorkload, ProviderWorkload
 from app.profiling.EnergyProfiler import RaplMeter, ScaphandreSampler, median_or_none, two_point
 from app.profiling.EnergyVariability import sample_statistics, summarize_energy_variability
 from app.profiling.FunctionUtilizationRunner import FunctionUtilizationRunner
@@ -52,7 +54,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
     def _measure_combined_long(self, language: str, name: str, directory: Path,
                                cases: list[list], n: int, entry: str,
                                container_id: str, reader, *,
-                               timer_seconds: float | None = None) -> dict:
+                               timer_seconds: float | None = None, configuration=None,
+                               auxiliary=None, guard=None) -> dict:
         """Una sola chiamata docker exec; i tre osservatori la delimitano insieme."""
         path = self._stream(directory, cases, len(cases) if timer_seconds is not None else n)
         idle_pids = self._docker_host_pids(name)
@@ -60,38 +63,89 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             self.scaphandre_url, container_id, name,
             host_pids=lambda: self._docker_host_pids(name), exclude_pids=idle_pids,
         )
-        memory = UtilizationSampler(reader, interval_seconds=self.sampling_interval_seconds)
+        auxiliary = auxiliary or {}
+        for role, (aux_name, aux_id, aux_reader) in auxiliary.items():
+            scaph.add_peer(role, aux_id, aux_name,
+                           host_pids=lambda aux_name=aux_name: self._docker_host_pids(aux_name))
+        readers = {"application": reader, **{role: info[2] for role, info in auxiliary.items()}}
+        samplers = {role: UtilizationSampler(r, interval_seconds=self.sampling_interval_seconds)
+                    for role, r in readers.items()}
         scaph_started = False
-        memory_started = False
+        started_samplers = []
         completed = False
         timer_metadata: dict = {}
+        options = {"configuration": configuration} if configuration is not None else {}
+        if guard is not None:
+            options["guard"] = guard
+        bounds = []
         def execute_workload():
-            if timer_seconds is None:
-                self._call(name, language, path, entry=entry)
-            else:
-                timer_metadata.update(self._call_timer(
-                    name, language, path, entry=entry, seconds=timer_seconds,
-                    max_invocations=n))
+            if auxiliary:
+                bounds.append(time.monotonic())
+            try:
+                if timer_seconds is None:
+                    self._call(name, language, path, entry=entry, **options)
+                else:
+                    timer_metadata.update(self._call_timer(
+                        name, language, path, entry=entry, seconds=timer_seconds,
+                        max_invocations=n, **options))
+            finally:
+                if auxiliary:
+                    bounds.append(time.monotonic())
 
+        sampled = {}
         try:
             scaph.start()
             scaph_started = True
-            memory.start()
-            memory_started = True
-            before = reader.snapshot()
+            for role, sampler in samplers.items():
+                sampler.start()
+                started_samplers.append(role)
+            before = {role: r.snapshot() for role, r in readers.items()}
             energy, _ = self.rapl.measure(execute_workload)
-            after = reader.snapshot()
+            after = {role: r.snapshot() for role, r in readers.items()}
             completed = True
         finally:
+            # Always stop every started observer, even if another one fails.
+            failures = []
+            active_error = sys.exception()
+            for role in started_samplers:
+                try:
+                    window_args = ({"measurement_window": tuple(bounds),
+                                    "boundary_snapshots": (before[role], after[role])}
+                                   if completed and auxiliary and len(bounds) == 2 else {})
+                    sampled[role] = samplers[role].stop(**window_args)
+                except Exception as exc:
+                    failures.append(exc)
             try:
-                sampled = memory.stop() if memory_started else None
+                stop_args = ({"measurement_window": tuple(bounds)}
+                             if completed and auxiliary and len(bounds) == 2 else {})
+                attributed = scaph.stop(**stop_args) if scaph_started else None
+            except Exception as exc:
+                failures.append(exc)
             finally:
-                attributed = scaph.stop() if scaph_started else None
-        if not completed:
+                if failures and active_error is None:
+                    raise RuntimeError("Campionatore risorse interrotto") from failures[0]
+                if failures and active_error is not None:
+                    active_error.add_note("Observer cleanup also failed: " + repr(failures[0]))
+        if not completed or (auxiliary and len(bounds) != 2):
             raise RuntimeError("Misurazione congiunta non completata")
+        if attributed.get("status") == "sampler_thread_not_stopped":
+            raise RuntimeError("Scaphandre non si e' arrestato: misura interrotta")
         actual_n = timer_metadata["invocations"] if timer_seconds is not None else n
-        utilization = calculate_utilization(before, after, sampled, energy.elapsed_s,
-                                            actual_n, reader.limits)
+        utilization = calculate_utilization(before["application"], after["application"], sampled["application"],
+                                            energy.elapsed_s, actual_n, reader.limits)
+        aux_results = {}
+        peers = scaph.peer_results() if auxiliary else {}
+        for role, (_, aux_id, aux_reader) in auxiliary.items():
+            aux_results[role] = {"container_id": aux_id, "limits": dict(aux_reader.limits),
+                "utilization": calculate_utilization(before[role], after[role], sampled[role],
+                    energy.elapsed_s, actual_n, aux_reader.limits, allow_unlimited_cpu=True),
+                "scaphandre": peers[role]}
+        if auxiliary:
+            # Refuse even a non-fatal cgroup OOM during provider profiling.
+            for role, resources in [("application", utilization),
+                                    *((r, v["utilization"]) for r, v in aux_results.items())]:
+                if (resources["memory_events_delta"].get("oom") or 0) > 0:
+                    raise RuntimeError("OOM during provider profiling: " + role)
         diagnostics = attributed.get("diagnostics", {})
         self._notify(
             f"Scaphandre {language}: {attributed['status']}; "
@@ -106,6 +160,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             "rapl_package_incremental_estimate_j": None,  # Assegnato dopo il riferimento idle.
             "scaphandre": attributed,
             "utilization": utilization,
+            **({"auxiliary": aux_results} if auxiliary else {}),
         }
 
     def _paired_combined(self, language: str, name: str, directory: Path,
@@ -150,6 +205,59 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
         }
         return short, long, baseline
 
+    def _auxiliary_readers(self, workload):
+        result = {}
+        for role, name in workload.auxiliary_containers.items():
+            info = self._execute([self.docker, "inspect", "--format", "{{.Id}}", name])
+            cid = info.stdout.decode("ascii", "replace").strip()
+            if info.returncode or len(cid) != 64 or any(c not in "0123456789abcdef" for c in cid):
+                raise RuntimeError("Container ausiliario non identificabile: " + role)
+            result[role] = (name, cid, self._reader(name, auxiliary=True))
+        return result
+
+    def _paired_provider(self, workload, language, directory, n, auxiliary, *, timer_seconds, policy):
+        """One E1 and one continuous EN. No resets inside either window."""
+        points, readings = [], []
+        for count, duration in ((1, None), (n, timer_seconds)):
+            with self.workload_container(workload, language, directory, reset_after=False) as (name, cid, config):
+                reader = self._reader(name, expected_memory_bytes=workload.memory_limit_bytes)
+                guard = self._provider_resource_guard(reader, auxiliary, workload, policy)
+                initial_storage = workload.storage_inventory()
+                if points and initial_storage != points[0]["resource_guard"]["storage_initial"]:
+                    raise RuntimeError("Provider initial storage differs between E1 and EN")
+                initial = guard()
+                before = self.rapl.idle_power()
+                guard()
+                point = self._measure_combined_long(language, name, directory, workload.cases,
+                    count, workload.entry, cid, reader, configuration=config, auxiliary=auxiliary,
+                    guard=guard, timer_seconds=duration)
+                after = self.rapl.idle_power()
+                if not all(math.isfinite(v) and v >= 0 for v in (before, after)):
+                    raise RuntimeError("Riferimenti idle RAPL non validi")
+                idle = (before + after) / 2
+                point["idle_reference_w"] = idle
+                point["rapl_package_incremental_estimate_j"] = self._net(
+                    point["rapl_package_gross_j"], point["elapsed_seconds"], idle)
+                final = guard()
+                final_storage = workload.storage_inventory()
+                point["resource_guard"] = {"initial": initial, "final": final,
+                    "storage_initial": initial_storage, "storage_final": final_storage,
+                    **({"application_tmp_proof": config.scratch_storage}
+                       if config.scratch_storage is not None else {})}
+                points.append(point)
+                readings.extend((before, after))
+        spread = max(readings) - min(readings)
+        unstable = spread > max(3.0, 0.25 * statistics.median(readings))
+        return points[0], points[1], {"method": "provider_separate_idle_brackets_per_point",
+            "before_one_w": readings[0], "after_one_w": readings[1],
+            "before_n_w": readings[2], "after_n_w": readings[3],
+            "between_one_and_n_w": None,
+            "one_reference_w": points[0]["idle_reference_w"],
+            "many_reference_w": points[1]["idle_reference_w"], "range_w": spread,
+            "idle_four_point_statistics_w": sample_statistics(readings),
+            "stability": "needs_validation" if unstable else "nominal",
+            "note": "Independent idle brackets; after-window idle includes retained service state."}
+
     def _calibrate_per_language(self, language: str, name: str, directory: Path,
                                 cases: list[list], start_n: int, max_n: int,
                                 target_seconds: float, entry: str) -> tuple[int, list[dict]]:
@@ -189,7 +297,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             min_long_seconds: float = 20.0,
             calibration_mode: str = "common", timer_seconds: float | None = None,
             min_invocations_warning: int = 30,
-            validation_suite=None, validation_case_id: str | None = None) -> dict:
+            validation_suite=None, validation_case_id: str | None = None,
+            provider_workload: ProviderWorkload | None = None) -> dict:
         """Calibra N una volta, quindi misura entrambi i linguaggi su una finestra comune."""
         if not self._entry.fullmatch(entry) or entry == "main":
             raise ValueError("Entry point invalido")
@@ -214,6 +323,14 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             raise ValueError("Durata Timer non valida")
         if timer_target is not None and self.timeout_seconds is not None and timer_target >= self.timeout_seconds:
             raise ValueError("Timer deve essere inferiore al timeout del processo")
+        provider_policy = None
+        if provider_workload is not None:
+            if self.timeout_seconds is None:
+                raise ValueError("Provider profiling: timeout Docker finito obbligatorio")
+            if self.docker != provider_workload.docker or entry != provider_workload.entry or cases != provider_workload.cases:
+                raise ValueError("Profiling provider workload mismatch")
+            provider_policy = provider_workload.admit_continuous(calibration_mode=calibration_mode,
+                invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
         py_code = python_source.read_text(encoding="utf-8")
         go_code = go_source.read_text(encoding="utf-8")
         if not py_code.strip() or not go_code.strip():
@@ -221,7 +338,11 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
         harness = self._validation_harness.read_text(encoding="utf-8")
         if harness.count(self._marker) != 1:
             raise RuntimeError("Marker GoHarness inatteso")
-        environment = self.preflight()
+        if provider_workload is not None:
+            if (hashlib.sha256(py_code.encode()).hexdigest() != provider_workload.suite.source_sha256
+                    or hashlib.sha256(go_code.encode()).hexdigest() != provider_workload.go_sha256):
+                raise ValueError("Profiling provider source mismatch")
+        environment = self.preflight(images=[]) if provider_workload is not None else self.preflight()
         environment["rapl"] = self.rapl.preflight()
         self._scaphandre_preflight()
         names = {lang: "function-util-" + lang + "-" + uuid.uuid4().hex[:10]
@@ -231,31 +352,39 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             folders = {lang: root / lang for lang in names}
             for folder in folders.values():
                 folder.mkdir()
-            (folders["python"] / "function.py").write_text(py_code, encoding="utf-8")
-            (folders["python"] / "PythonEnergyHarness.py").write_text(
-                self._python_harness.read_text(encoding="utf-8"), encoding="utf-8")
-            (folders["go"] / "function.go").write_text(go_code, encoding="utf-8")
-            (folders["go"] / "harness.go").write_text(
-                harness.replace(self._marker, entry), encoding="utf-8")
+            workload = provider_workload or StandaloneWorkload(python_code=py_code, go_code=go_code, go_harness=harness,
+                entry=entry, python_image=self.python_image, go_image=self.go_image,
+                go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go)
+            workload.stage(folders, python_harness=self._python_harness)
             containers = {}
             try:
                 self._notify("Preparazione: compilazione Go (fuori dalle misure)")
-                self._compile_go(folders["go"])
-                self._notify("Preparazione: avvio container Python/Go a 1 CPU e 1 GiB")
-                for language, image in (("python", self.python_image), ("go", self.go_image)):
-                    containers[language] = self._launch(names[language], folders[language], image)
-                self._notify("Preflight: equivalenza di una chiamata Python/Go")
-                checked = {}
-                for language in names:
-                    path = self._stream(folders[language], cases, 1)
-                    _, checked[language] = self._call(names[language], language, path,
-                                                      entry=entry, capture=True)
-                preflight_method = self._check_profile_preflight(
-                    checked["python"]["value"], checked["go"]["value"],
-                    validation_suite=validation_suite, validation_case_id=validation_case_id,
-                    cases=cases)
-                self._notify(f"Preflight superato: {preflight_method}")
-                readers = {language: self._reader(names[language]) for language in names}
+                workload.compile_go(folders["go"])
+                if provider_workload is not None:
+                    checked = self._preflight_prepared_workload(workload, folders)
+                    preflight_method = checked["method"]
+                    auxiliary = self._auxiliary_readers(workload)
+                    environment["provider_workload"] = workload.provenance()
+                    environment["provider_workload"]["profiling_enabled"] = True
+                    environment["images"] = list(workload.provenance()["images"].values()) + [workload.provenance()["build_image"]]
+                    environment["docker_limits"] = {"cpus": 1, "memory_bytes": workload.memory_limit_bytes}
+                    environment["auxiliary_limits"] = {role: r.limits for role, (_, _, r) in auxiliary.items()}
+                else:
+                    self._notify("Preparazione: avvio container Python/Go a 1 CPU e 1 GiB")
+                    for language, image in (("python", self.python_image), ("go", self.go_image)):
+                        containers[language] = self._launch(names[language], folders[language], image)
+                    self._notify("Preflight: equivalenza di una chiamata Python/Go")
+                    checked = {}
+                    for language in names:
+                        path = self._stream(folders[language], cases, 1)
+                        _, checked[language] = self._call(names[language], language, path,
+                                                          entry=entry, capture=True)
+                    preflight_method = self._check_profile_preflight(
+                        checked["python"]["value"], checked["go"]["value"],
+                        validation_suite=validation_suite, validation_case_id=validation_case_id,
+                        cases=cases)
+                    self._notify(f"Preflight superato: {preflight_method}")
+                    readers = {language: self._reader(names[language]) for language in names}
                 n = invocations
                 calibration = []
                 fixed_n = invocations == max_invocations and calibration_mode != "timer"
@@ -322,7 +451,10 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     for language in order:
                         self._notify(f"Ripetizione {rep + 1}/{repetitions}: {language} "
                                      f"(E1 + {'Timer' if calibration_mode == 'timer' else 'N'} con tutti i sensori)")
-                        if calibration_mode == "timer":
+                        if provider_workload is not None:
+                            short, long, idle = self._paired_provider(workload, language, folders[language],
+                                max_invocations, auxiliary, timer_seconds=timer_target, policy=provider_policy)
+                        elif calibration_mode == "timer":
                             short, long, idle = self._paired_combined(
                                 language, names[language], folders[language], cases,
                                 max_invocations, entry, containers[language], readers[language],
@@ -353,6 +485,9 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                                 attributed / actual_n if attributed is not None else None),
                             "resources": resources,
                         }
+                        if provider_workload is not None:
+                            record["rapl_gross_amortized_j_per_invocation"] = long["rapl_package_gross_j"]/actual_n
+                            record["rapl_incremental_amortized_j_per_invocation"] = long["rapl_package_incremental_estimate_j"]/actual_n
                         records[language].append(record)
                         if calibration_mode == "timer":
                             self._notify(
@@ -374,6 +509,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                                  "memory_current_peak_sampled_bytes", "memory_anon_peak_sampled_bytes",
                                  "memory_current_peak_above_baseline_bytes", "wall_seconds_per_invocation",
                                  "cpu_throttled_seconds")
+                if provider_workload is not None:
+                    resource_keys += ("memory_current_mean_sampled_bytes",)
                 for language, rows in records.items():
                     stats = {}
                     for key in energy_keys + resource_keys:
@@ -385,8 +522,31 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                         stats[key + "_std"] = std
                         if key in energy_keys:
                             stats[key + "_resolved_repetitions"] = valid
+                    if provider_workload is not None:
+                        for key in ("rapl_gross_amortized_j_per_invocation", "rapl_incremental_amortized_j_per_invocation"):
+                            median, std, valid = self._median_stats([row[key] for row in rows], minimum=majority)
+                            stats[key], stats[key+"_std"], stats[key+"_resolved_repetitions"] = median, std, valid
                     stats["rapl_idle_drift_flagged_repetitions"] = sum(
                         row["idle_bracketing"]["stability"] != "nominal" for row in rows)
+                    if provider_workload is not None:
+                        stats["auxiliary"] = {}
+                        for role in auxiliary:
+                            details = {}
+                            for key in ("cpu_seconds_per_invocation", "cpu_utilization_one_core_percent",
+                                        "cpu_utilization_of_quota_percent", "memory_current_mean_sampled_bytes",
+                                        "memory_current_peak_sampled_bytes"):
+                                vals = [row["many"]["auxiliary"][role]["utilization"].get(key) for row in rows]
+                                median, std, valid = self._median_stats(vals)
+                                details[key], details[key+"_std"] = median, std
+                                details[key+"_resolved_repetitions"] = valid
+                            vals = [row["many"]["auxiliary"][role]["scaphandre"].get("attributed_j") for row in rows]
+                            vals = [v / row["actual_invocations"] if v is not None else None for v, row in zip(vals, rows)]
+                            median, std, valid = self._median_stats(vals, minimum=majority)
+                            details["scaphandre_attributed_j_per_invocation"] = median
+                            details["scaphandre_attributed_j_per_invocation_std"] = std
+                            details["scaphandre_attributed_j_per_invocation_resolved_repetitions"] = valid
+                            details["scope"] = "persistent_service_total_not_idle_subtracted"
+                            stats["auxiliary"][role] = details
                     stats["repetitions"] = rows
                     summary[language] = stats
                 energy_variability = {
@@ -417,18 +577,50 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                             detail = records[language][i-1]["many"].get("timer") or {}
                             if detail.get("stop_reason") == "invocation_cap_reached":
                                 quality_warnings.append(
-                                    f"{language}: ripetizione {i}, cap invocazioni raggiunto "
+                                    f"{language}: ripetizione {i}, {detail['stop_reason']} "
                                     f"prima di {timer_target:g} s")
+                if provider_workload is not None:
+                    for language, stats in summary.items():
+                        for role, detail in stats["auxiliary"].items():
+                            valid = detail["scaphandre_attributed_j_per_invocation_resolved_repetitions"]
+                            if valid != repetitions:
+                                quality_warnings.append(f"Scaphandre {language}/{role}: {valid}/{repetitions} valid repetitions")
                 gains = {}
                 for key in energy_keys + resource_keys:
                     if key in ("cpu_utilization_of_quota_percent", "cpu_throttled_seconds"):
                         continue
                     p, g = summary["python"][key], summary["go"][key]
                     gains[key] = 100 * (p - g) / p if p is not None and g is not None and p > 0 else None
+                # Preserve raw data but do not publish energy gains for the short
+                # incomplete or unstable continuous measurements.
+                if provider_workload is not None:
+                    for key in energy_keys:
+                        eligible = all(
+                            row["many"]["timer"]["workload_seconds"] >= timer_target
+                            and row["actual_invocations"] >= min_invocations_warning
+                            and (key == "scaphandre_attributed_j_per_invocation" or
+                                 row["idle_bracketing"]["stability"] == "nominal")
+                            and row[key] is not None for rows in records.values() for row in rows)
+                        if not eligible:
+                            gains[key] = None
                 return {
                     "schema_version": 1,
+                    **({"provider_policy": provider_policy, "provider_preflight": checked,
+                        "energy_gain_quality": "gains_suppressed_when_insufficient_or_unstable",
+                        "measurement_scope": {"rapl": "host_cpu_package_including_provider_and_proxy",
+                            "application": "container_cgroup_including_descendants",
+                            "auxiliary": "separate_persistent_container_cgroups_and_scaphandre_estimates",
+                            "resets_inside_measured_windows": False,
+                            "fresh_application_container_per_point": True,
+                            "service_reset_before_each_point": True,
+                            "service_process_restarted_between_points": False,
+                            "auxiliary_scaphandre_idle_subtracted": False,
+                            "scaphandre_complete_scrapes_within_exec_only": True,
+                            "scaphandre_shared_http_scrape": True}}
+                        if provider_workload is not None else {}),
                     "kind": "local_combined_function_cpu_memory_energy_comparison",
-                    "method": ("timer_variable_N_cgroups_v2_RAPL_two_point_scaphandre"
+                    "method": (provider_policy["protocol"] if provider_policy is not None else
+                               "timer_variable_N_cgroups_v2_RAPL_two_point_scaphandre"
                                if calibration_mode == "timer" else
                                "single_N_stream_cgroups_v2_RAPL_two_point_scaphandre_same_window"),
                     "definition": "La finestra N comprende docker exec, harness e JSON; compila fuori misura",
@@ -440,6 +632,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                         "docker_exec_starts_new_process_for_each_E1_and_EN": True,
                         "module_initialization_once_per_process": True,
                         "N_calls_share_one_process": True,
+                        **({"resets_and_idle_excluded_from_timer": True, "single_EN_per_replica": True}
+                           if provider_policy is not None else {}),
                         "application_state_reset_between_calls_within_N": False,
                         "json_decode_and_encode_per_invocation": True,
                         "inputs_cycle_over_test_cases": True,
@@ -483,7 +677,10 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     "energy_gain_percent": {k: gains[k] for k in energy_keys},
                     "limitations": [
                         "RAPL misura il package CPU e include il costo host dei sampler concorrenti; non e' direttamente confrontabile col RAPL v7 senza polling concorrente.",
-                        "RAPL incrementale usa idle locali prima/tra/dopo E1/EN: l'idle non sottrae precisamente il costo di polling durante EN.",
+                        ("RAPL incrementale usa due riferimenti idle distinti per ciascun punto E1/EN; "
+                         "l'idle finale include lo stato residuo del servizio; non sottrae precisamente il polling."
+                         if provider_workload is not None else
+                         "RAPL incrementale usa idle locali prima/tra/dopo E1/EN: l'idle non sottrae precisamente il costo di polling durante EN."),
                         "Scaphandre stima potenza attribuita al processo e la estrapola sui tratti non coperti: non e' energia fisica misurata dal processo.",
                         "CPU/RAM sono contabilizzate nel cgroup Docker; non misurano solo il corpo funzione.",
                         "Picco RAM e' campionato, non il massimo esatto; memory.peak include l'intera vita del container.",
@@ -493,10 +690,20 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                         "Con timer, N varia anche tra le repliche: gli input sono template JSON in memoria, nuovamente deserializzati a ogni chiamata, non uno stream pre-generato da disco.",
                         "Timer interrompe il ciclo soltanto al termine della chiamata: una funzione lenta puo' superare la durata richiesta.",
                         "La soglia minima di invocazioni e' soltanto diagnostica, non certifica significativita' statistica.",
+                        *(["Provider timer: single continuous EN; no resets during measurement. Resource guard is sampled and does not guarantee absence of OOM or ENOSPC.",
+                           "RAPL e' del package CPU host e include Floci e proxy; le stime Scaphandre non si sommano a RAPL. L'energia fisica SSD non e' misurata; eventuale writeback del kernel puo' proseguire dopo EN.",
+                           "Floci conserva il processo e puo' conservare allocazioni interne anche dopo il reset logico.",
+                           "La RAM riportata include page cache; il guard dello storage persistente distingue le pagine pulite recuperabili.",
+                           "Il costo ammortizzato include startup, distinto dalla stima marginale.",
+                           "Le snapshot cgroup delimitano docker exec con un piccolo scarto sequenziale fra container.",
+                           "I campioni Scaphandre completamente fuori o a cavallo dei bordi di docker exec sono esclusi.",
+                           "Le stime Scaphandre dei servizi persistenti sono lorde, non depurate dall'idle.",
+                           "La rete e lo storage sono emulati localmente; non equivalgono alle latenze AWS reali."]
+                          if provider_workload is not None else []),
                     ],
                 }
             finally:
-                for name in names.values():
+                for name in (names.values() if provider_workload is None else ()):
                     try:
                         self._execute([self.docker, "rm", "-f", name], timeout=12)
                     except RuntimeError:

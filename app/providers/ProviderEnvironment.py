@@ -8,6 +8,8 @@ provider resta di competenza di un adattatore separato.
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import time
@@ -71,13 +73,16 @@ class ProviderEnvironment:
     """
 
     def __init__(self, *, provider: str = "aws", docker: str = "docker",
-                 health_timeout_seconds: float = 30.0) -> None:
+                 health_timeout_seconds: float = 30.0, persistent_s3: bool = False) -> None:
         if provider not in FLOCI_PROVIDERS:
             raise ValueError(f"Provider non supportato: {provider}")
         if not docker or not isinstance(docker, str):
             raise ValueError("Eseguibile Docker non valido")
         if not 0 < health_timeout_seconds <= 300:
             raise ValueError("Timeout health non valido")
+        if type(persistent_s3) is not bool or (persistent_s3 and provider != "aws"):
+            raise ValueError("Persistent S3 requires AWS")
+        self.persistent_s3 = persistent_s3
         self.spec = FLOCI_PROVIDERS[provider]
         self.docker = docker
         self.health_timeout_seconds = health_timeout_seconds
@@ -90,6 +95,11 @@ class ProviderEnvironment:
         self._network_created = False
         self._control_network_created = False
         self._container_created = False
+        self.volume_name = f"spec2faas-provider-data-{suffix}" if persistent_s3 else None
+        self._volume_created = False
+        self._disk_path = None
+        self._disk_device = None
+        self._disk_total = None
 
     @property
     def container_endpoint(self) -> str:
@@ -165,8 +175,194 @@ class ProviderEnvironment:
             f"stato Docker={status!r}; log={logs[-800:]}"
         )
 
+    DATA_PATH = "/app/data"
+    DISK_RESERVE_BYTES = 2 * 1024**3
+    DISK_RESERVE_FRACTION = .05
+
+    @staticmethod
+    def _filesystem_mount(path: Path) -> tuple[Path, str]:
+        """Resolve the host filesystem containing the local Docker volume.
+
+        Docker's private directory can be inaccessible to an unprivileged user;
+        use its containing mount point, not an unrelated filesystem in $HOME.
+        """
+        mounts = []
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            left, right = line.split(" - ", 1)
+            raw = left.split()[4]
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw))
+            if path.is_relative_to(mount):
+                mounts.append((mount, right.split()[0]))
+        if not mounts:
+            raise ProviderEnvironmentError("Cannot locate local Docker volume filesystem")
+        mount, fs = max(mounts, key=lambda x: len(x[0].parts))
+        if fs in {"tmpfs", "ramfs", "devtmpfs"}:
+            raise ProviderEnvironmentError("Persistent S3 volume is on a RAM filesystem")
+        return mount, fs
+
+    def _prepare_disk_observer(self):
+        details = json.loads(self._docker("volume", "inspect", self.volume_name))
+        if len(details) != 1 or details[0].get("Name") != self.volume_name or details[0].get("Driver") != "local" or details[0].get("Options"):
+            raise ProviderEnvironmentError("Expected an exclusive local Docker volume")
+        if (details[0].get("Labels") or {}).get("spec2faas.session") != self.container_name:
+            raise ProviderEnvironmentError("Expected an exclusive local Docker volume")
+        raw_path = details[0].get("Mountpoint", "")
+        path = Path(raw_path)
+        if not path.is_absolute():
+            raise ProviderEnvironmentError("Invalid Docker volume mountpoint")
+        mount, fs = self._filesystem_mount(path)
+        # Cross-check the selected filesystem against the actual mounted volume.
+        mounts = json.loads(self._docker("inspect", "--format", "{{json .Mounts}}", self.container_name))
+        if not any(m.get("Type") == "volume" and m.get("Name") == self.volume_name
+                   and m.get("Source") == raw_path and m.get("Destination") == self.DATA_PATH
+                   and m.get("RW") is True for m in mounts):
+            raise ProviderEnvironmentError("Persistent S3 volume not mounted as requested")
+        output = self._docker("exec", self.container_name, "df", "-Pk", self.DATA_PATH)
+        fields = output.splitlines()[-1].split()
+        if len(fields) != 6:
+            raise ProviderEnvironmentError("Cannot verify Docker volume filesystem capacity")
+        total, available = int(fields[1])*1024, int(fields[3])*1024
+        # When permitted, stat the actual volume rather than its parent mount.
+        try:
+            os.statvfs(path)
+            observed = path
+        except OSError:
+            observed = mount
+        stat = os.statvfs(observed)
+        host_total = stat.f_blocks * stat.f_frsize
+        host_free = stat.f_bavail * stat.f_frsize
+        if (abs(host_total-total) >= 1024 or
+                abs(host_free-available) > max(64*1024**2, total//1000)):
+            raise ProviderEnvironmentError("Host and Docker volume filesystem do not match; local disk monitoring unavailable")
+        self._disk_path = observed
+        self._disk_device = os.stat(observed).st_dev
+        self._disk_total = host_total
+        self.disk_filesystem = fs
+        self.disk_snapshot()
+
+    def verify_workload_disk(self, volume_name: str, container_name: str) -> dict:
+        """Verify private /tmp uses the same monitored local filesystem as S3.
+
+        Only called before a measured action. Both volumes must share the
+        actual device, so the existing host statvfs guard covers both.
+        """
+        disk = self.disk_snapshot()
+        details = json.loads(self._docker("volume", "inspect", volume_name))
+        if (len(details) != 1 or details[0].get("Name") != volume_name
+                or details[0].get("Driver") != "local" or details[0].get("Options")
+                or (details[0].get("Labels") or {}).get("spec2faas.workload") != container_name):
+            raise ProviderEnvironmentError("Expected an exclusive local scratch volume")
+        raw_path = details[0].get("Mountpoint", "")
+        path = Path(raw_path)
+        if not path.is_absolute():
+            raise ProviderEnvironmentError("Invalid scratch volume mountpoint")
+        mount, fs = self._filesystem_mount(path)
+        mounts = json.loads(self._docker("inspect", "--format", "{{json .Mounts}}", container_name))
+        if not any(m.get("Type") == "volume" and m.get("Name") == volume_name
+                   and m.get("Source") == raw_path and m.get("Destination") == "/tmp"
+                   and m.get("RW") is True for m in mounts):
+            raise ProviderEnvironmentError("Scratch volume not mounted at /tmp")
+        try:
+            observed_device = os.stat(path).st_dev
+        except OSError:
+            observed_device = os.stat(mount).st_dev
+        fields = self._docker("exec", container_name, "df", "-Pk", "/tmp").splitlines()[-1].split()
+        if len(fields) != 6:
+            raise ProviderEnvironmentError("Cannot verify scratch filesystem capacity")
+        total, available = int(fields[1])*1024, int(fields[3])*1024
+        if (fs != self.disk_filesystem or observed_device != self._disk_device
+                or abs(total - disk["filesystem_bytes"]) >= 1024
+                or abs(available - disk["available_bytes"]) > max(64*1024**2, total//1000)):
+            raise ProviderEnvironmentError("Scratch volume is not on the monitored S3 filesystem")
+        return {"mode": "persistent_private_volume", "volume": volume_name,
+                "mount": "/tmp", "shared_disk_guard": True, "disk": disk}
+
+    def disk_snapshot(self) -> dict:
+        """Cheap host statvfs; no Docker exec, S3 listing or write during EN."""
+        if not self.persistent_s3 or self._disk_path is None:
+            raise ProviderEnvironmentError("Persistent S3 disk observer not prepared")
+        stat = os.statvfs(self._disk_path)
+        total = stat.f_blocks * stat.f_frsize
+        free = stat.f_bavail * stat.f_frsize
+        if os.stat(self._disk_path).st_dev != self._disk_device or total != self._disk_total:
+            raise ProviderEnvironmentError("Docker volume filesystem changed during measurement")
+        reserve = max(self.DISK_RESERVE_BYTES, int(total*self.DISK_RESERVE_FRACTION))
+        if free <= reserve:
+            raise ProviderEnvironmentError(f"Provider disk safety stop: {free} bytes free, reserve {reserve}")
+        if stat.f_files and stat.f_favail < 1024:
+            raise ProviderEnvironmentError("Provider disk safety stop: insufficient free inodes")
+        return {"filesystem_bytes": total, "available_bytes": free, "reserve_bytes": reserve,
+                "filesystem": self.disk_filesystem, "available_inodes": stat.f_favail if stat.f_files else None}
+
+    # Use an existing pipeline image rather than assuming that a minimal
+    # Floci image contains find/stat, a shell, or a particular multicall binary.
+    STORAGE_INSPECTOR_IMAGE = "python:3.11-alpine"
+    _STORAGE_INSPECTOR = """
+import json, os, stat, sys
+
+def fail(error):
+    raise error
+
+count = total = 0
+for directory, _, filenames in os.walk(sys.argv[1], onerror=fail, followlinks=False):
+    for filename in filenames:
+        if filename.endswith('.s3data'):
+            info = os.lstat(os.path.join(directory, filename))
+            if not stat.S_ISREG(info.st_mode):
+                raise RuntimeError('Non-regular S3 payload file')
+            count += 1
+            total += info.st_size
+print(json.dumps({'objects': count, 'bytes': total}))
+"""
+
+    def verify_s3_files(self, inventory: dict) -> dict:
+        """Verify actual S3 payload files without copying or reading their data.
+
+        The inspector mounts only the exclusive volume, read-only, with no
+        network. It runs after the original oracle, outside measured windows.
+        """
+        if not self._volume_created or not inventory or inventory.get("objects", 0) <= 0:
+            raise ProviderEnvironmentError("Cannot attest disk-backed S3 without original objects")
+        image = self._docker("image", "inspect", "--format", "{{.Id}}", self.STORAGE_INSPECTOR_IMAGE)
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            raise ProviderEnvironmentError("Invalid storage inspector image identity")
+        name = self.container_name + "-storage-inspector-" + uuid.uuid4().hex[:8]
+        failure = None
+        try:
+            output = self._docker(
+                "run", "--rm", "--pull=never", "--name", name,
+                "--network=none", "--read-only", "--user=0:0",
+                "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE",
+                "--security-opt=no-new-privileges", "--memory=128m", "--pids-limit=32",
+                "--mount", f"type=volume,source={self.volume_name},target=/data,readonly,volume-nocopy",
+                "--entrypoint", "python", image, "-I", "-c", self._STORAGE_INSPECTOR, "/data", timeout=60)
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            # Also remove a possibly still-running inspector on CLI timeout.
+            # --rm normally removes it before this explicit cleanup.
+            try:
+                self._docker("rm", "-f", name, timeout=30)
+            except ProviderEnvironmentError as exc:
+                if "no such container" not in str(exc).lower():
+                    if failure is None:
+                        raise
+                    failure.add_note("Storage inspector cleanup: " + str(exc))
+        try:
+            observed = json.loads(output)
+        except (ValueError, TypeError) as exc:
+            raise ProviderEnvironmentError("Invalid persistent S3 file inventory") from exc
+        if (not isinstance(observed, dict)
+                or any(type(observed.get(key)) is not int or observed[key] < 0 for key in ("objects", "bytes"))
+                or observed["objects"] != inventory["objects"] or observed["bytes"] != inventory["bytes"]):
+            raise ProviderEnvironmentError("Persistent S3 file inventory differs from original S3 object inventory: "
+                                           f"S3={inventory!r}, files={observed!r}")
+        return {"mode": "persistent", "objects": observed["objects"], "payload_file_bytes": observed["bytes"],
+                "volume": self.volume_name, "inspection_image_id": image, "disk": self.disk_snapshot()}
+
     def start(self) -> "ProviderEnvironment":
-        if self._network_created or self._control_network_created or self._container_created:
+        if self._network_created or self._control_network_created or self._container_created or self._volume_created:
             raise ProviderEnvironmentError("Sessione provider gia' avviata")
         try:
             self.image_id = self._docker("image", "inspect", "--format", "{{.Id}}",
@@ -182,6 +378,16 @@ class ProviderEnvironment:
             self._docker("network", "create", "--driver", "bridge",
                          self.control_network_name)
             self._control_network_created = True
+            storage_flags = []
+            if self.persistent_s3:
+                self._volume_created = True  # UUID-owned, also clean up a partial launch
+                self._docker("volume", "create", "--driver", "local", "--label",
+                             f"spec2faas.session={self.container_name}", self.volume_name)
+                storage_flags = ["--env", "FLOCI_STORAGE_SERVICES_S3_MODE=persistent",
+                                 "--env", f"FLOCI_STORAGE_PERSISTENT_PATH={self.DATA_PATH}",
+                                 "--mount", f"type=volume,source={self.volume_name},target={self.DATA_PATH}"]
+            if self.persistent_s3:
+                self._container_created = True
             self._docker(
                 "run", "--detach", "--pull=never", "--name", self.container_name,
                 "--network", self.control_network_name,
@@ -194,7 +400,8 @@ class ProviderEnvironment:
                 "--security-opt=no-new-privileges",
                 "--memory=1g", "--pids-limit=256",
                 "--env", f"{self.spec.storage_environment[0]}={self.spec.storage_environment[1]}",
-                self.spec.image,
+                *storage_flags,
+                self.image_id if self.persistent_s3 else self.spec.image,
             )
             self._container_created = True
             self._docker("network", "connect", "--alias", self.spec.alias,
@@ -202,9 +409,14 @@ class ProviderEnvironment:
             self._assert_container_running()
             self.host_endpoint = f"http://127.0.0.1:{self._host_port()}"
             self._wait_healthy()
+            if self.persistent_s3:
+                self._prepare_disk_observer()
             return self
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                exc.add_note("Provider cleanup: " + str(cleanup_error))
             raise
 
     @staticmethod
@@ -266,30 +478,37 @@ class ProviderEnvironment:
         raise ProviderEnvironmentError(f"Health di Floci non raggiungibile: {last_error}")
 
     def close(self) -> None:
-        if self._container_created:
+        errors = []
+        def remove(flag, command, absent):
+            if not getattr(self, flag):
+                return
             try:
-                self._docker("rm", "-f", self.container_name, timeout=15)
-            except ProviderEnvironmentError:
-                pass
-            self._container_created = False
-        if self._network_created:
-            try:
-                self._docker("network", "rm", self.network_name, timeout=15)
-            except ProviderEnvironmentError:
-                pass
-            self._network_created = False
-        if self._control_network_created:
-            try:
-                self._docker("network", "rm", self.control_network_name,
-                             timeout=15)
-            except ProviderEnvironmentError:
-                pass
-            self._control_network_created = False
+                self._docker(*command, timeout=60 if self.persistent_s3 else 15)
+            except ProviderEnvironmentError as exc:
+                if absent not in str(exc).lower():
+                    errors.append(str(exc))
+                    return
+            setattr(self, flag, False)
+        remove("_container_created", ("rm", "-f", *( ("-v",) if self.persistent_s3 else ()), self.container_name), "no such container")
+        # Remove the entire exclusive volume, including files not known to S3,
+        # temporary parts, journals and metadata. No global prune or host rm.
+        remove("_volume_created", ("volume", "rm", self.volume_name), "no such volume")
+        remove("_network_created", ("network", "rm", self.network_name), "not found")
+        remove("_control_network_created", ("network", "rm", self.control_network_name), "not found")
         self.host_endpoint = None
         self.image_id = None
+        self._disk_path = None
+        if errors:
+            raise ProviderEnvironmentError("Incomplete provider cleanup for " + self.container_name +
+                (" / " + self.volume_name if self.volume_name else "") + ": " + "; ".join(errors))
 
     def __enter__(self) -> "ProviderEnvironment":
         return self.start()
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            if exc_value is None:
+                raise
+            exc_value.add_note("Provider cleanup: " + str(cleanup_error))

@@ -1,5 +1,6 @@
 """Bounded runtime capabilities; configuration is independent of task IDs.
-The resource limits are validation limits, not profiling settings.
+Runtime resource limits are shared with profiling; the safety coefficients only
+affect repeated provider measurements.
 """
 from __future__ import annotations
 
@@ -69,6 +70,7 @@ class ProviderRuntimeProfile:
     contract_asset: str | None = None
     contract_asset_suffix: str = ''
     source_contract: str = ''
+    profiling_emergency_fraction: float = 0.85
 
     def __post_init__(self):
         for name in ('memory_mib', 'tmpfs_mib', 'pids_limit', 'python_timeout_seconds',
@@ -77,6 +79,8 @@ class ProviderRuntimeProfile:
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f'Invalid resource limit: {name}')
+        if not 0 < self.profiling_emergency_fraction < 1:
+            raise ValueError('Invalid profiling resource safety policy')
         for relative, target in self.python_symlinks:
             path = PurePosixPath(relative)
             if (not path.parts or path.is_absolute() or path.as_posix() != relative

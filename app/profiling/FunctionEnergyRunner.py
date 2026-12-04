@@ -13,7 +13,10 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable
+from contextlib import contextmanager
+from dataclasses import replace
 
+from app.profiling.ProfilingWorkload import StandaloneWorkload
 from app.profiling.EnergyProfiler import RaplMeter, ScaphandreSampler, median_or_none, two_point
 from app.profiling.EnergyVariability import sample_statistics, summarize_energy_variability
 
@@ -90,14 +93,8 @@ class FunctionEnergyRunner:
 
     def _container_flags(self, name: str, directory: Path, *, writable: bool) -> list[str]:
         """Imposta limiti Docker coerenti con il validatore Go."""
-        mount = f"type=bind,src={directory},dst=/work" + ("" if writable else ",readonly")
-        flags = [
-            "--pull=never", "--name", name, "--network=none", "--read-only",
-            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64",
-            "--memory=1g", "--memory-swap=1g", "--cpus=1",
-            "--user", f"{os.getuid()}:{os.getgid()}", "--mount", mount,
-            "--workdir", "/work", "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m",
-        ]
+        flags = ["--pull=never", "--name", name,
+                 *StandaloneWorkload.container_flags(directory, writable=writable)]
         # Solo runtime Go energetico, non Python né compilatore. Docker exec
         # eredita l'ambiente del container anche per preflight e calibrazione.
         if (self.go_gomaxprocs is not None and not writable
@@ -128,9 +125,10 @@ class FunctionEnergyRunner:
         if not (directory / "runner").is_file():
             raise RuntimeError("Il compilatore Go non ha prodotto il binario")
 
-    def _launch(self, name: str, directory: Path, image: str) -> str:
+    def _launch(self, name: str, directory: Path, image: str, *, configuration=None) -> str:
         """Avvia il container prima del benchmark, mantenendolo inattivo."""
-        flags = self._container_flags(name, directory, writable=False)
+        flags = (self._container_flags(name, directory, writable=False) if configuration is None
+                 else ["--pull=never", "--name", name, *configuration.flags])
         result = self._execute([self.docker, "run", "--detach", *flags,
                                 image, "sleep", "2147483647" if self.timeout_seconds is None else "3600"])
         if result.returncode:
@@ -139,6 +137,97 @@ class FunctionEnergyRunner:
         if not re.fullmatch(r"[0-9a-f]{64}", container_id):
             raise RuntimeError("Docker non ha restituito un ID valido")
         return container_id
+
+    @contextmanager
+    def prepared_workload(self, workload):
+        """Stage and compile outside measurements; caller owns provider session."""
+        with tempfile.TemporaryDirectory(prefix="function_profile_workload_") as work:
+            root = Path(work)
+            folders = {lang: root / lang for lang in ("python", "go")}
+            for folder in folders.values():
+                folder.mkdir()
+            workload.stage(folders, python_harness=self._python_harness)
+            workload.compile_go(folders["go"])
+            yield folders
+
+    def _scratch_command(self, *args, timeout=30, absent=None):
+        result = self._execute([self.docker, *args], timeout=timeout)
+        if result.returncode:
+            detail = (result.stderr or result.stdout).decode("utf-8", "replace")
+            if absent is None or absent not in detail.lower():
+                raise RuntimeError(f"Profiling scratch {' '.join(args)}: {detail[:500]}")
+        return result.stdout.decode("utf-8", "replace").strip()
+
+    @contextmanager
+    def workload_container(self, workload, language, directory, *, reset_after=True):
+        name = "function-workload-" + language + "-" + uuid.uuid4().hex[:10]
+        volume = ("spec2faas-provider-tmp-" + uuid.uuid4().hex
+                  if workload.disk_backed_tmp else None)
+        configuration = (workload.execution_configuration(language, directory, scratch_volume=volume)
+                         if volume else workload.execution_configuration(language, directory))
+        workload.before_measurement(language)
+        launch_attempted = False
+        volume_attempted = False
+        try:
+            if volume:
+                self._notify(f"Profiling /tmp on disk: {volume} ({language})")
+                volume_attempted = True  # UUID-owned, also clean partial creation
+                created = self._scratch_command("volume", "create", "--driver", "local", "--label",
+                                                f"spec2faas.workload={name}", volume)
+                if created != volume:
+                    raise RuntimeError("Unexpected profiling scratch volume name")
+            launch_attempted = True
+            container = self._launch(name, directory, configuration.image,
+                                     configuration=configuration)
+            if volume:
+                # New local volume is root-owned; grant normal /tmp permissions.
+                # Only this setup command runs as root, outside the sensors.
+                proof = workload.runtime.session.verify_workload_disk(volume, name)
+                self._scratch_command("exec", "--user", "0:0", name, "chmod", "1777", "/tmp")
+                self._scratch_command("exec", name, "sh", "-ec",
+                    'test -z "$(ls -A /tmp)"; umask 077; : > /tmp/.spec2faas-write-check; rm /tmp/.spec2faas-write-check')
+                configuration = replace(configuration, scratch_storage=proof)
+            yield name, container, configuration
+        finally:
+            # Never remove the volume or reset provider state while the
+            # application might still be running. Surface cleanup errors.
+            if launch_attempted:
+                outcome = self._execute([self.docker, "rm", "-f", name], timeout=15)
+                if outcome.returncode:
+                    detail = outcome.stderr.decode("utf-8", "replace")
+                    if "No such container:" not in detail:
+                        raise RuntimeError("Unable to remove workload container: " + name + ": " + detail[:500]
+                                           + ("; scratch volume: " + volume if volume else ""))
+            if volume_attempted:
+                self._scratch_command("volume", "rm", volume, timeout=60, absent="no such volume")
+                self._notify(f"Profiling /tmp volume removed: {volume}")
+            if reset_after:
+                workload.after_measurement(language)
+
+    def _preflight_prepared_workload(self, workload, folders) -> dict:
+        results = {}
+        for language in ("python", "go"):
+            with self.workload_container(workload, language, folders[language]) as (name, container, configuration):
+                path = self._stream(folders[language], workload.cases, 1)
+                _, row = self._call(name, language, path, entry=workload.entry, capture=True,
+                                    configuration=configuration)
+                workload.validate_preflight(language, row["value"])
+                proof = workload.verify_storage_backend()
+                results[language] = {"status": "passed", "invocations": 1,
+                                     "container_id": container,
+                                     **({"storage_backend_proof": proof} if proof is not None else {}),
+                                     **({"application_tmp_proof": configuration.scratch_storage}
+                                        if configuration.scratch_storage is not None else {})}
+        return {"status": "passed", "method": "original_provider_oracle",
+                "measurements_performed": False, "llm_calls": 0,
+                "languages": results, "workload": workload.provenance()}
+
+    def preflight_workload(self, workload) -> dict:
+        """One original invocation per language, without sensors or calibration."""
+        if self.docker != workload.docker:
+            raise ValueError("Docker runtime mismatch")
+        with self.prepared_workload(workload) as folders:
+            return self._preflight_prepared_workload(workload, folders)
 
     def _docker_host_pids(self, container_name: str) -> set[int]:
         """Recupera i PID host effettivi del container, anche con cgroups v2.
@@ -160,20 +249,60 @@ class FunctionEnergyRunner:
             pids.add(int(line.strip()))
         return pids
 
+    def _abort_workload(self, process, name):
+        # Killing the client alone does not reliably terminate docker exec.
+        # Stop the container first; the owning context removes it and resets
+        # the service only after the workload is stopped.
+        try:
+            result = self._execute([self.docker, "kill", name], timeout=10)
+            if result.returncode:
+                removed = self._execute([self.docker, "rm", "-f", name], timeout=15)
+                if removed.returncode and b"No such container:" not in removed.stderr:
+                    raise RuntimeError("Cannot stop unsafe workload container: " + name)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+    def _guarded_run(self, command, *, name, guard, stdin, stdout, stderr):
+        """Bound the actual exec with the host resource guard; no output buffered."""
+        if guard is None:
+            return subprocess.run(command, stdin=stdin, stdout=stdout, stderr=stderr,
+                                  timeout=self.timeout_seconds, check=False)
+        guard()
+        with subprocess.Popen(command, stdin=stdin, stdout=stdout, stderr=stderr) as proc:
+            deadline = time.monotonic() + self.timeout_seconds
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, self.timeout_seconds)
+                    try:
+                        proc.wait(timeout=min(.1, remaining))
+                        guard()
+                        return proc
+                    except subprocess.TimeoutExpired:
+                        guard()
+            except BaseException as exc:
+                try:
+                    self._abort_workload(proc, name)
+                except Exception as cleanup_error:
+                    exc.add_note("Emergency cleanup: " + repr(cleanup_error))
+                raise
+
     def _call(self, name: str, language: str, input_path: Path,
-              *, entry: str, capture: bool = False) -> tuple[float, dict | None]:
+              *, entry: str, capture: bool = False, configuration=None, guard=None) -> tuple[float, dict | None]:
         """Esegue uno stream nel container già avviato; evita di accumulare output in RAM."""
-        program = (["python", "-I", "/work/PythonEnergyHarness.py", "/work/function.py", entry]
-                   if language == "python" else ["/work/runner"])
+        program = list(StandaloneWorkload.program(language, entry))
+        if configuration is not None:
+            program = list(configuration.program)
         command = [self.docker, "exec", "--interactive", name, *program]
         with input_path.open("rb") as input_file, tempfile.TemporaryFile() as error_file:
             with tempfile.TemporaryFile() as output_file:
                 started = time.monotonic()
                 try:
-                    completed = subprocess.run(
-                        command, stdin=input_file, stdout=output_file if capture else subprocess.DEVNULL,
-                        stderr=error_file, timeout=self.timeout_seconds, check=False,
-                    )
+                    completed = self._guarded_run(command, name=name, guard=guard, stdin=input_file,
+                        stdout=output_file if capture else subprocess.DEVNULL, stderr=error_file)
                 except subprocess.TimeoutExpired as exc:
                     raise RuntimeError(f"Timeout esecuzione {language}") from exc
                 elapsed = time.monotonic() - started
@@ -193,7 +322,7 @@ class FunctionEnergyRunner:
                 return elapsed, rows[0]
 
     def _call_timer(self, name: str, language: str, input_path: Path, *, entry: str,
-                    seconds: float, max_invocations: int) -> dict:
+                    seconds: float, max_invocations: int, configuration=None, guard=None) -> dict:
         """Esegue un processo che cicla input JSON fino al tempo richiesto.
 
         I metadati di fine lavoro provengono dallo stesso harness che ha
@@ -201,15 +330,13 @@ class FunctionEnergyRunner:
         """
         marker = "__SPEC2FAAS_TIMER_V1__"
         extra = ["--timer-seconds", str(seconds), "--timer-max-invocations", str(max_invocations)]
-        program = (["python", "-I", "/work/PythonEnergyHarness.py", "/work/function.py", entry, *extra]
-                   if language == "python" else ["/work/runner", *extra])
+        program = [*(StandaloneWorkload.program(language, entry) if configuration is None
+                     else configuration.program), *extra]
         command = [self.docker, "exec", "--interactive", name, *program]
         with input_path.open("rb") as input_file, tempfile.TemporaryFile() as error_file:
             try:
-                completed = subprocess.run(
-                    command, stdin=input_file, stdout=subprocess.DEVNULL,
-                    stderr=error_file, timeout=self.timeout_seconds, check=False,
-                )
+                completed = self._guarded_run(command, name=name, guard=guard, stdin=input_file,
+                    stdout=subprocess.DEVNULL, stderr=error_file)
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(f"Timeout Timer {language}") from exc
             if completed.returncode:
@@ -447,12 +574,10 @@ class FunctionEnergyRunner:
             folders = {lang: root / lang for lang in names}
             for folder in folders.values():
                 folder.mkdir()
-            (folders["python"] / "function.py").write_text(python_code, encoding="utf-8")
-            (folders["python"] / "PythonEnergyHarness.py").write_text(
-                self._python_harness.read_text(encoding="utf-8"), encoding="utf-8")
-            (folders["go"] / "function.go").write_text(go_code, encoding="utf-8")
-            (folders["go"] / "harness.go").write_text(
-                harness.replace(self._marker, entry), encoding="utf-8")
+            workload = StandaloneWorkload(python_code=python_code, go_code=go_code, go_harness=harness,
+                entry=entry, python_image=self.python_image, go_image=self.go_image,
+                go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go)
+            workload.stage(folders, python_harness=self._python_harness)
             try:
                 if self.scaphandre_url:
                     import urllib.request
@@ -475,7 +600,7 @@ class FunctionEnergyRunner:
                     if not available:
                         raise RuntimeError("Scaphandre raggiungibile ma metrica dei processi assente dopo 3 tentativi")
                 self._notify("Preparazione: compilazione Go fuori dal benchmark")
-                self._compile_go(folders["go"])
+                workload.compile_go(folders["go"])
                 self._notify("Preparazione: avvio dei container Python e Go")
                 for language, image in (("python", self.python_image), ("go", self.go_image)):
                     containers[language] = self._launch(names[language], folders[language], image)

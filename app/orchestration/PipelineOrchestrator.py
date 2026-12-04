@@ -11,6 +11,7 @@ import math
 import re
 import uuid
 from datetime import datetime, timezone
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from app.agents.translation.PromptProfiles import validate_profiles
 from app.profiling.EnergyProfiler import RaplMeter
 from app.profiling.EnergyVariability import energy_variability_lines
 from app.profiling.FunctionCombinedRunner import FunctionCombinedRunner
+from app.profiling.ProfilingWorkload import ProviderWorkload
 from app.redataset import ReDatasetRepository
 from app.validation.DockerGoRunner import DockerGoRunner
 from app.validation.HumanevalCases import HumanEvalCaseExtractor, original_python_test_source
@@ -278,8 +280,6 @@ class PipelineOrchestrator:
             raise ValueError("Configurazione preparazione ambienti non valida")
         # Il provider verra' risolto dai sorgenti per ogni singola funzione.
         # Per un task provider la preparazione dell'ambiente e' automatica.
-        if prepare_environment and mode == "reuse" and not environment_model:
-            raise ValueError("--mode reuse con --prepare-environment richiede --environment-model")
         if deploy_language not in ("none", "go"):
             raise ValueError("Deployment disponibile in questa fase: none oppure go")
         if deploy_language == "go":
@@ -393,14 +393,18 @@ class PipelineOrchestrator:
             )
         provider_runtime = None
         if dependency.status == "supported":
-            if not no_profile or mode != "translate" or deploy_language != "none":
-                raise ValueError(
-                    "Funzione con provider riconosciuto automaticamente: "
-                    "in questa prima fase sono disponibili traduzione e validazione "
-                    "(--mode translate --no-profile --deploy-language none). "
-                    "La profilazione con Floci sara' integrata separatamente; "
-                    "non vengono prodotte misure non confrontabili."
-                )
+            if deploy_language != "none" or (not no_profile and mode != "reuse"):
+                raise ValueError("La profilazione con Floci in questa fase richiede reuse; "
+                                 "il deployment provider resta disabilitato")
+            if not no_profile:
+                ProviderWorkload.check_profile_configuration(task_id, calibration_mode=calibration_mode,
+                    invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
+                if any(x is not None for x in (profile_args_json, profile_args_file, profile_case_id)):
+                    raise ValueError("Provider profiling: usare esclusivamente il caso originale generato")
+                if timeout_docker == -1:
+                    raise ValueError("Provider profiling: timeout Docker finito obbligatorio")
+            if mode == "reuse" and (environment_model is not None or debug_model is not None):
+                raise ValueError("Reuse provider deterministico: non indicare modelli LLM")
             if not prepare_environment:
                 prepare_environment = True
                 self.progress("[Dependencies] Preparazione ambiente Python/Go attivata automaticamente")
@@ -411,6 +415,8 @@ class PipelineOrchestrator:
             )
         elif provider_fixture is not None:
             raise ValueError("--provider-fixture e' utilizzabile soltanto per una funzione con provider")
+        if provider_runtime is None and prepare_environment and mode == "reuse" and not environment_model:
+            raise ValueError("--mode reuse con --prepare-environment richiede --environment-model")
         if environment_model is not None and not prepare_environment:
             raise ValueError("--environment-model richiede --prepare-environment")
         source, suite, entry, python_path = prepare_suite(
@@ -464,13 +470,14 @@ class PipelineOrchestrator:
         }
         write_json_atomic(report_path, report)
 
+        provider_stack = ExitStack()
+        provider_workload = None
         try:
             report["stage"] = "translation" if mode == "translate" else "reuse_verification"
             write_json_atomic(report_path, report)
             if mode == "translate":
                 self.progress("Traduzione e debugging LLM: inizio")
                 from app.RunTranslationDebug import run_once
-                from contextlib import nullcontext
                 # La stessa sessione e lo stesso bucket coprono reference,
                 # traduzione iniziale e tutti i tentativi del Debugger.
                 with (provider_runtime if provider_runtime is not None else nullcontext()):
@@ -536,7 +543,7 @@ class PipelineOrchestrator:
             report["translation"].update({"go_path": str(go_path),
                                           "go_sha256": sha256_file(go_path),
                                           "validated_status": provenance.get("final_status", provenance.get("status"))})
-            if mode == "reuse" and prepare_environment:
+            if mode == "reuse" and prepare_environment and provider_runtime is None:
                 # Le traduzioni precedenti possono avere solo l'ambiente Go:
                 # per la rivalidazione costruire una nuova baseline Docker
                 # indipendente, prima di eseguire qualsiasi test Python.
@@ -578,13 +585,48 @@ class PipelineOrchestrator:
                     "model": environment_model, "max_repairs": environment_max_repairs}
             if mode == "reuse":
                 self.progress("Rivalidazione Python e Go su tutti i test originali")
-                checked = await asyncio.to_thread(revalidate_existing, source, suite, go_path, entry,
-                                                  report.get("environment"))
+                if provider_runtime is not None:
+                    report["translation"].update({
+                        "original_report_sha256": sha256_file(saved_dir / "report.json"),
+                        "llm_calls": 0,
+                    })
+                    report["provider"]["original_validation"] = provenance.get("provider_validation")
+                    report["stage"] = "reuse_validation"
+                    report["validation"]["status"] = "running"
+                    write_json_atomic(report_path, report)
+                    # Session ownership stays here; the runtime owns validation,
+                    # SDK preparation and service-specific identity checks.
+                    if not no_profile:
+                        provider_runtime.persistent_s3 = provider_runtime.service == "s3"
+                        provider_stack.enter_context(provider_runtime)
+                        if provider_runtime.persistent_s3:
+                            self.progress("Floci S3 persistente: volume temporaneo " + str(getattr(provider_runtime.session, "volume_name", None)))
+                    with (provider_runtime if no_profile else nullcontext()):
+                        checked, local_provider, local_go = await asyncio.to_thread(
+                            provider_runtime.revalidate_reuse, source, suite, go_path, entry, provenance)
+                    if not no_profile:
+                        provider_workload = ProviderWorkload(runtime=provider_runtime, go_path=go_path,
+                            revalidation=checked, go_gomaxprocs=go_gomaxprocs)
+                    report["provider"] = {"status": "validated", **local_provider,
+                                          "automatic_detection": True, "profiling_supported": not no_profile,
+                                          "profiling_scope": "continuous_timer" if not no_profile else None,
+                                          "original_validation": provenance["provider_validation"]}
+                    report["environment"] = {
+                        "status": "completed", "python": None, "go": local_go,
+                        "python_reference": {
+                            "type": "sebs_original_provider_reference",
+                            "source_sha256": suite.source_sha256, "test_sha256": suite.test_sha256,
+                            "wrapper_sha256": local_provider["wrapper_sha256"],
+                            "reference_image_id": local_provider["reference_image_id"],
+                        }, "model": None, "preparation": "deterministic_provider_reuse"}
+                else:
+                    checked = await asyncio.to_thread(revalidate_existing, source, suite, go_path, entry,
+                                                      report.get("environment"))
                 report["validation"].update(checked)
             else:
                 report["validation"].update({"status": "passed", "verified_in_translation_pipeline": True,
                                             "python_cases": len(suite.cases), "go_cases": len(suite.cases)})
-            if prepare_environment:
+            if prepare_environment and not (mode == "reuse" and provider_runtime is not None):
                 env_info = report.get("environment") or {}
                 if (not isinstance(env_info, dict)
                         or (env_info.get("go") or {}).get("status") != "completed"
@@ -630,7 +672,9 @@ class PipelineOrchestrator:
             else:
                 report["stage"] = "profiling"
                 write_json_atomic(report_path, report)
-                self.progress("Profilazione congiunta delle sole funzioni Python/Go")
+                self.progress("Profilazione congiunta Python/Go con servizi ausiliari separati"
+                              if provider_workload is not None else
+                              "Profilazione congiunta delle sole funzioni Python/Go")
                 profiler = FunctionCombinedRunner(
                     rapl=RaplMeter(access=rapl_access),
                     scaphandre_url=scaphandre_url, timeout_seconds=timeout_docker,
@@ -656,6 +700,7 @@ class PipelineOrchestrator:
                     repetitions=repetitions, min_long_seconds=min_long_seconds,
                     calibration_mode=calibration_mode, timer_seconds=timer_seconds,
                     min_invocations_warning=min_invocations_warning,
+                    **({"provider_workload": provider_workload} if provider_workload is not None else {}),
                 )
                 if (measured.get("python_sha256") != suite.source_sha256 or
                         measured.get("go_sha256") != sha256_file(go_path) or
@@ -663,6 +708,20 @@ class PipelineOrchestrator:
                         measured.get("entry_point") != entry):
                     raise RuntimeError("Il report di profilazione non corrisponde ai sorgenti/input validati")
                 measurement_path = directory / "profiling.json"
+                if provider_workload is not None:
+                    # Preserve raw measurements even if removing the private volume fails.
+                    measured["provider_cleanup"] = {"status": "pending"}
+                    report["profiling"]["path"] = str(measurement_path)
+                    write_json_atomic(measurement_path, measured)
+                    try:
+                        provider_stack.close()
+                    except Exception as cleanup_error:
+                        measured["provider_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                        write_json_atomic(measurement_path, measured)
+                        report["provider_cleanup"] = measured["provider_cleanup"]
+                        raise
+                    measured["provider_cleanup"] = {"status": "completed", "owned_session_removed": True}
+                    report["provider_cleanup"] = measured["provider_cleanup"]
                 write_json_atomic(measurement_path, measured)
                 # Stampa le statistiche dopo le finestre di misura: non
                 # introduce I/O nelle acquisizioni RAPL o Scaphandre.
@@ -738,6 +797,18 @@ class PipelineOrchestrator:
             write_json_atomic(report_path, report)
             return report, report_path
         except Exception as exc:
+            if provider_runtime is not None and not no_profile and "provider_cleanup" not in report:
+                try:
+                    provider_stack.close()
+                except Exception as cleanup_error:
+                    report["provider_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                    exc.add_note(str(cleanup_error))
+            if report.get("stage") == "reuse_validation":
+                report["validation"]["status"] = "failed"
+                report["provider"]["status"] = "failed"
+            if report.get("stage") == "profiling":
+                report["profiling"]["status"] = "failed"
+                report["profiling"]["error"] = {"type": type(exc).__name__, "message": str(exc)}
             if report.get("stage") == "deployment":
                 report["deployment"]["status"] = "failed"
                 report["deployment"]["error"] = {"type": type(exc).__name__, "message": str(exc)}
@@ -746,3 +817,5 @@ class PipelineOrchestrator:
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()
             write_json_atomic(report_path, report)
             raise
+        finally:
+            provider_stack.close()

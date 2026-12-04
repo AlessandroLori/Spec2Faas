@@ -1,22 +1,34 @@
 """Harness Python per invocazioni JSON-lines nei container per la misura energetica."""
 
+import importlib
 import importlib.util
 import json
 import math
 import sys
 import time
+from pathlib import Path
 from contextlib import redirect_stdout
 
 
 def load_function(path: str, entry: str):
     """Carica l'entry point una sola volta: l'import appartiene allo startup."""
-    spec = importlib.util.spec_from_file_location("python_energy_function", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("Sorgente Python non caricabile")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    with redirect_stdout(sys.stderr):
-        spec.loader.exec_module(module)
+    if path.startswith("package:"):
+        # -I removes the current directory from sys.path. Only the staged
+        # package root is added, never user site packages or arbitrary imports.
+        package = path.removeprefix("package:")
+        if not package or any(not part.isidentifier() for part in package.split(".")):
+            raise ValueError("Package Python non valido")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        with redirect_stdout(sys.stderr):
+            module = importlib.import_module(package)
+    else:
+        spec = importlib.util.spec_from_file_location("python_energy_function", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("Sorgente Python non caricabile")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        with redirect_stdout(sys.stderr):
+            spec.loader.exec_module(module)
     function = getattr(module, entry, None)
     if not callable(function):
         raise RuntimeError("Entry point Python inesistente o non richiamabile")

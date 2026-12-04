@@ -204,6 +204,69 @@ class DockerGoRunner:
                 return f"Immagine Docker non disponibile localmente: {image}"
         return None
 
+    def stage_candidate(self, directory: Path, code: str, entry_point: str) -> None:
+        """Shared immutable source, harness, SDK helper and auxiliary staging."""
+        if not self._IDENTIFIER.fullmatch(entry_point) or entry_point == "main":
+            raise ValueError("Entry point Go non valido")
+        sdk = getattr(self.provider_runtime, "go_sdk", None)
+        if not isinstance(sdk, ProviderGoSdk):
+            sdk = None
+        harness = self._harness_path.read_text(encoding="utf-8")
+        if harness.count(self._ENTRY_MARKER) != 1:
+            raise RuntimeError("Marker GoHarness inatteso")
+        harness = harness.replace(self._ENTRY_MARKER, entry_point)
+        (directory / "function.go").write_text(code, encoding="utf-8")
+        (directory / "harness.go").write_text(harness, encoding="utf-8")
+        if sdk is not None:
+            (directory / ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")).write_bytes(sdk.helper.read_bytes())
+        auxiliary = getattr(self.provider_runtime, 'go_auxiliary_files', {})
+        for name, data in (auxiliary.items() if isinstance(auxiliary, dict) else ()):
+            if type(name) is not str or '\x00' in name:
+                raise ValueError('Invalid auxiliary path')
+            relative = PurePosixPath(name)
+            if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
+                    or any(p.startswith('.') for p in relative.parts) or '\\' in name):
+                raise ValueError('Invalid auxiliary path')
+            target = directory / relative
+            if target.exists() or type(data) is not bytes:
+                raise ValueError('Invalid auxiliary file')
+            target.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            target.write_bytes(data)
+            target.chmod(0o644)
+
+    def compile_command(self, directory: Path, *, name: str, binary: str = "function_runner") -> list[str]:
+        """Same offline compiler contract for validation and profiling."""
+        if not self._IDENTIFIER.fullmatch(binary):
+            raise ValueError("Invalid binary name")
+        sdk = getattr(self.provider_runtime, "go_sdk", None)
+        if not isinstance(sdk, ProviderGoSdk):
+            sdk = None
+        return self._container_command(
+            name=name, directory=directory, image=self.build_image,
+            writable=True, program=(
+                ["go", "-C", "/opt/spec2faas", "build", "-mod=vendor", "-trimpath",
+                 "-o", f"/work/{binary}", "/work/function.go", "/work/harness.go",
+                 *(["/work/" + ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")] if sdk is not None else [])]
+                if self.go_modules_enabled else
+                ["go", "build", "-trimpath", "-o", f"/work/{binary}",
+                 "function.go", "harness.go"]),
+        )
+
+    def image_identity(self, image: str) -> str:
+        """Resolve an already prepared local image without downloading it."""
+        result = subprocess.run([self.docker_executable, "image", "inspect", "--format", "{{.Id}}", image],
+                                capture_output=True, timeout=20, check=False)
+        identity = result.stdout.decode("utf-8", "replace").strip()
+        if result.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity):
+            raise RuntimeError("Invalid local Docker image identity: " + image)
+        return identity
+
+    def compile_staged(self, directory: Path, *, binary: str = "function_runner"):
+        """Compile an already staged candidate; retain validation diagnostics."""
+        name = "redataset-build-" + uuid.uuid4().hex
+        command = self.compile_command(directory, name=name, binary=binary)
+        return self._call_container(command, name=name, timeout=self.compile_timeout_seconds)
+
     def run(self, code: str, *, entry_point: str, suite: PreparedSuite) -> ExecutionResult:
         """Compila una volta, poi verifica tutti i casi nel container runtime."""
         if not self.enabled:
@@ -244,44 +307,11 @@ class DockerGoRunner:
             problem = self.preflight()
             if problem is not None:
                 return outcome("tool_unavailable", error_message=problem)
-        harness = self._harness_path.read_text(encoding="utf-8")
-        harness = harness.replace(self._ENTRY_MARKER, entry_point)
         with tempfile.TemporaryDirectory(prefix="redataset_go_docker_") as workdir:
             directory = Path(workdir)
-            (directory / "function.go").write_text(code, encoding="utf-8")
-            (directory / "harness.go").write_text(harness, encoding="utf-8")
-            if sdk is not None:
-                (directory / ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")).write_bytes(sdk.helper.read_bytes())
-            auxiliary = getattr(self.provider_runtime, 'go_auxiliary_files', {})
-            for name, data in (auxiliary.items() if isinstance(auxiliary, dict) else ()):
-                if type(name) is not str or '\x00' in name:
-                    raise ValueError('Invalid auxiliary path')
-                relative = PurePosixPath(name)
-                if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
-                        or any(p.startswith('.') for p in relative.parts) or '\\' in name):
-                    raise ValueError('Invalid auxiliary path')
-                target = directory / relative
-                if target.exists() or type(data) is not bytes:
-                    raise ValueError('Invalid auxiliary file')
-                target.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
-                target.write_bytes(data)
-                target.chmod(0o644)
-
-            build_name = "redataset-build-" + uuid.uuid4().hex
-            compile_cmd = self._container_command(
-                name=build_name, directory=directory, image=self.build_image,
-                writable=True, program=(
-                    ["go", "-C", "/opt/spec2faas", "build", "-mod=vendor", "-trimpath",
-                     "-o", "/work/function_runner", "/work/function.go", "/work/harness.go",
-                     *(["/work/" + ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")] if sdk is not None else [])]
-                    if self.go_modules_enabled else
-                    ["go", "build", "-trimpath", "-o", "/work/function_runner",
-                     "function.go", "harness.go"]),
-            )
+            self.stage_candidate(directory, code, entry_point)
             start = time.perf_counter()
-            status, exit_code, stdout, stderr = self._call_container(
-                compile_cmd, name=build_name, timeout=self.compile_timeout_seconds,
-            )
+            status, exit_code, stdout, stderr = self.compile_staged(directory)
             compile_seconds = time.perf_counter() - start
             if status != "ok":
                 mapping = {"timeout": "compile_timeout", "output_limit": "protocol_error"}

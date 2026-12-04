@@ -41,6 +41,21 @@ class ProviderGoSdk:
         self.image = base + "-" + self.helper_sha256[:12]
         self.image_id: str | None = None
 
+    def reuse_helper_compatibility(self, previous_sha256: str) -> str:
+        """Recognize exact identity or the audited additive S3 helper extension.
+
+        The earlier S3 helper is a byte-for-byte prefix of the current one;
+        only providerS3ListKeys was appended. No arbitrary hash mismatch is
+        accepted. A successful local original-oracle validation is still required.
+        """
+        if previous_sha256 == self.helper_sha256:
+            return "identical"
+        if (self.service == "s3"
+                and previous_sha256 == "0013a7c693f4ea146e5d04090e71e66f3c969b7217fa7ce75f50a7238cb99ef6"
+                and self.helper_sha256 == "d9c2960b533410e2862595afadb530f73b353c419adfb2bd57709d743bec2aaf"):
+            return "audited_additive_s3_listing"
+        raise ProviderGoSdkError("Helper Go originale non compatibile con quello locale")
+
     def _docker(self, args: list[str], *, timeout: float):
         try:
             return subprocess.run([self.docker, *args], capture_output=True,

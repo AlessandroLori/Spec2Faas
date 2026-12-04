@@ -80,6 +80,51 @@ class CgroupV2Reader:
             "memory_limit_bytes": None if memory == "max" else int(memory),
         }
 
+    @staticmethod
+    def clean_file_cache_bytes(stat: dict, current: int) -> int:
+        """Potentially reclaimable disk-backed clean cache, not anonymous/shmem.
+
+        Use only for the disk guard; raw memory.current remains the reported RAM.
+        Dirty/writeback pages cannot be assumed immediately reclaimable.
+        """
+        fields = ("file", "shmem", "file_dirty", "file_writeback")
+        if any(key not in stat for key in fields):
+            return 0
+        return min(current, max(0, stat["file"] - stat["shmem"] - stat["file_dirty"] - stat["file_writeback"]))
+
+    def memory_guard_snapshot(self) -> dict:
+        """Read only memory counters needed by the safety guard, not CPU/stat."""
+        events = self.path / "memory.events.local"
+        if not events.is_file():
+            events = self.path / "memory.events"
+        peak = self.path / "memory.peak"
+        current = int((self.path / "memory.current").read_text(encoding="ascii"))
+        maximum = int(peak.read_text(encoding="ascii")) if peak.is_file() else None
+        if current < 0 or (maximum is not None and maximum < 0):
+            raise RuntimeError("Invalid memory guard counter")
+        return {"memory_current_bytes": current, "memory_events": _key_values(events),
+                "clean_file_cache_bytes": self.clean_file_cache_bytes(_key_values(self.path / "memory.stat"), current),
+                "memory_peak_since_container_start_bytes": maximum}
+
+    def memory_constraints(self, *, disk_cache=False) -> dict:
+        """Independent cgroup budgets, including finite ancestor limits."""
+        result = {}
+        for path in (self.path, *self.path.parents):
+            maximum = path / "memory.max"
+            if not maximum.is_file():
+                break
+            raw = maximum.read_text(encoding="ascii").strip()
+            if raw != "max":
+                limit = int(raw)
+                used = int((path / "memory.current").read_text(encoding="ascii"))
+                if limit <= 0 or used < 0:
+                    raise RuntimeError("Invalid cgroup memory budget")
+                clean = (self.clean_file_cache_bytes(_key_values(path / "memory.stat"), used)
+                         if disk_cache and (path / "memory.stat").is_file() else 0)
+                result[str(path)] = {"limit": limit, "used": used, "clean_file_cache_bytes": clean}
+        return result
+
+
     def snapshot(self) -> dict:
         """Contatori monotoni CPU e stato memoria; memory.peak è dalla creazione."""
         try:
@@ -140,7 +185,7 @@ class UtilizationSampler:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def stop(self) -> dict:
+    def stop(self, *, measurement_window=None, boundary_snapshots=None) -> dict:
         if self._thread is None:
             raise RuntimeError("Campionatore non avviato")
         self._stop.set()
@@ -151,6 +196,15 @@ class UtilizationSampler:
             raise RuntimeError("Campionamento cgroups v2 interrotto") from self._error
         self._collect_once()
         snapshots = [s for _, s in self._samples]
+        if measurement_window is not None:
+            begin, end = measurement_window
+            if end <= begin or boundary_snapshots is None or len(boundary_snapshots) != 2:
+                raise RuntimeError("Invalid cgroup measurement window")
+            # Boundary CPU/RAM snapshots bracket docker exec as closely as
+            # possible; exclude samples acquired during later cleanup/idle.
+            snapshots = [boundary_snapshots[0],
+                         *(s for t, s in self._samples if begin <= t <= end),
+                         boundary_snapshots[1]]
         def max_available(key: str) -> int | None:
             values = [s[key] for s in snapshots if s[key] is not None]
             return max(values) if values else None
@@ -167,7 +221,7 @@ class UtilizationSampler:
 
 def calculate_utilization(before: dict, after: dict, sampled: dict,
                           elapsed_seconds: float, invocations: int,
-                          limits: dict) -> dict:
+                          limits: dict, *, allow_unlimited_cpu: bool = False) -> dict:
 
     """Contatori CPU esatti nel cgroup; picchi RAM campionati e dichiarati."""
 
@@ -179,7 +233,7 @@ def calculate_utilization(before: dict, after: dict, sampled: dict,
     if cpu_diff["usage_usec"] is None:
         raise RuntimeError("cpu.stat/usage_usec non disponibile")
     cores = limits["cpu_quota_cores"]
-    if cores is None or cores <= 0:
+    if (cores is None and not allow_unlimited_cpu) or (cores is not None and cores <= 0):
         raise RuntimeError("Quota CPU cgroup non applicata: benchmark non confrontabile")
     if limits["memory_limit_bytes"] is None:
         raise RuntimeError("Limite RAM del container non applicato")
@@ -199,7 +253,8 @@ def calculate_utilization(before: dict, after: dict, sampled: dict,
         "cpu_user_seconds": (cpu_diff["user_usec"] / 1e6 if cpu_diff["user_usec"] is not None else None),
         "cpu_system_seconds": (cpu_diff["system_usec"] / 1e6 if cpu_diff["system_usec"] is not None else None),
         "cpu_utilization_one_core_percent": 100 * cpu_seconds / elapsed_seconds,
-        "cpu_utilization_of_quota_percent": 100 * cpu_seconds / (elapsed_seconds * cores),
+        "cpu_utilization_of_quota_percent": (100 * cpu_seconds / (elapsed_seconds * cores)
+                                             if cores is not None else None),
         "cpu_throttled_periods": cpu_diff["nr_throttled"],
         "cpu_throttled_seconds": (cpu_diff["throttled_usec"] / 1e6
                                   if cpu_diff["throttled_usec"] is not None else None),

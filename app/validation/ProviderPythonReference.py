@@ -61,6 +61,19 @@ class ProviderPythonReferenceRunner:
         if size > (profile.staged_asset_total_limit if asset_mode else cls.MAX_TOTAL_BYTES):
             raise ValueError("Dimensione complessiva della reference eccessiva")
 
+    def stage_files(self, directory: Path, files: Mapping[str, bytes], *, asset_mode: bool = False) -> None:
+        """Stage original Python package and declared native links for either runner."""
+        self._safe_files(files, asset_mode=asset_mode, profile=self.profile)
+        for relative, content in files.items():
+            destination = directory.joinpath(*PurePosixPath(relative).parts)
+            destination.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            destination.write_bytes(content)
+            destination.chmod(0o644)
+        for relative, target in self.profile.python_symlinks:
+            executable = directory / relative
+            executable.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            executable.symlink_to(target)
+
     def run(self, *, session: ProviderEnvironment, image: str,
             files: Mapping[str, bytes], payload: dict) -> dict:
         if not isinstance(session, ProviderEnvironment) or session.host_endpoint is None:
@@ -92,15 +105,7 @@ class ProviderPythonReferenceRunner:
             staged_worker.chmod(0o644)
             directory = Path(temp) / "source"
             directory.mkdir(mode=0o755)
-            for relative, content in files.items():
-                destination = directory.joinpath(*PurePosixPath(relative).parts)
-                destination.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
-                destination.write_bytes(content)
-                destination.chmod(0o644)
-            for relative, target in self.profile.python_symlinks:
-                executable = directory / relative
-                executable.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
-                executable.symlink_to(target)
+            self.stage_files(directory, files, asset_mode="asset_manifest" in payload)
             command = [
                 self.docker, "run", "--rm", "--pull=never",
                 *network_args,

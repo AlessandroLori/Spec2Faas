@@ -8,9 +8,11 @@ import re
 import shutil
 import statistics
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
+from app.profiling.ProfilingWorkload import StandaloneWorkload
 from app.profiling.FunctionEnergyRunner import FunctionEnergyRunner
 from app.profiling.UtilizationProfiler import CgroupV2Reader, UtilizationSampler, calculate_utilization
 
@@ -55,7 +57,7 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
             flags.extend(["--env", f"GOMAXPROCS={self.go_gomaxprocs}"])
         return flags
 
-    def preflight(self) -> dict:
+    def preflight(self, *, images=None) -> dict:
         """Verifica Docker/cgroups v2 senza richiedere sudo né RAPL."""
         if os.getuid() == 0:
             raise RuntimeError("Avviare il profiler come utente host non root")
@@ -63,7 +65,8 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
             raise RuntimeError("Docker non disponibile nel PATH")
         if not Path("/sys/fs/cgroup/cgroup.controllers").exists():
             raise RuntimeError("Linux cgroups v2 non disponibile; il profiler non supporta cgroups v1")
-        for image in (self.python_image, self.build_image, self.go_image):
+        images = (self.python_image, self.build_image, self.go_image) if images is None else images
+        for image in images:
             result = self._execute([self.docker, "image", "inspect", image])
             if result.returncode:
                 raise RuntimeError(f"Immagine Docker mancante: {image}")
@@ -73,7 +76,7 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
         return {
             "docker_version": info.stdout.decode("utf-8", "replace").strip(),
             "cgroup_version": "v2",
-            "images": [self.python_image, self.build_image, self.go_image],
+            "images": list(images),
             "docker_limits": {"cpus": 1, "memory": "1g", "memory_swap": "1g"},
             "go_runtime": {
                 "gomaxprocs_mode": "automatic" if self.go_gomaxprocs is None else "explicit",
@@ -81,7 +84,8 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
             },
         }
 
-    def _reader(self, name: str) -> CgroupV2Reader:
+    def _reader(self, name: str, *, expected_memory_bytes: int = 1024 ** 3,
+                expected_cores: float | None = 1.0, auxiliary: bool = False) -> CgroupV2Reader:
         """Ottiene il cgroup dal PID host del container, non dal nome della funzione."""
         result = self._execute([self.docker, "inspect", "--format", "{{.State.Pid}}", name])
         if result.returncode:
@@ -92,11 +96,79 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
         reader = CgroupV2Reader.from_host_pid(int(raw))
         cores = reader.limits["cpu_quota_cores"]
         limit = reader.limits["memory_limit_bytes"]
-        if cores is None or abs(cores - 1.0) > 0.001:
-            raise RuntimeError(f"Limite --cpus=1 non applicato dal cgroup: {cores}")
-        if limit is None or limit != 1024 ** 3:
-            raise RuntimeError(f"Limite Docker --memory=1g non applicato: {limit}")
+        if not auxiliary and (cores is None or abs(cores - expected_cores) > 0.001):
+            raise RuntimeError(f"Limite --cpus={expected_cores:g} non applicato dal cgroup: {cores}")
+        if not auxiliary and (limit is None or limit != expected_memory_bytes):
+            raise RuntimeError(f"Limite Docker memoria atteso {expected_memory_bytes} non applicato: {limit}")
+        if auxiliary and (limit is None or limit <= 0):
+            raise RuntimeError("Limite RAM ausiliario assente")
         return reader
+
+    def _provider_resource_guard(self, reader, auxiliary, workload, policy):
+        """Guard actual resources, never estimate or reduce the invocation count.
+
+        Disk-backed S3 and application scratch may accumulate clean page cache.
+        Do not treat reclaimable file pages as a growing heap. All reads during
+        execution use host files/statvfs, not Docker exec or S3. Other workloads
+        retain the existing hard tmpfs size limit.
+        """
+        readers = {"application": reader, **{r: x[2] for r, x in auxiliary.items()}}
+        initial = {role: r.memory_guard_snapshot() for role, r in readers.items()}
+        baseline_events = {role: dict(v["memory_events"]) for role, v in initial.items()}
+        disk = policy["disk_backed_s3"]
+        scratch = policy.get("disk_backed_tmp", False)
+        if scratch and not disk:
+            raise RuntimeError("Disk scratch requires the verified S3 filesystem observer")
+        fraction = policy["emergency_fraction"]
+        limits = {role: r.limits["memory_limit_bytes"] for role, r in readers.items()}
+        if any(not v or v <= 0 for v in limits.values()):
+            raise RuntimeError("Missing provider resource memory limit")
+        def observe():
+            values = {}
+            for role, r in readers.items():
+                snapshot = r.memory_guard_snapshot()
+                limit = limits[role]
+                disk_role = (disk and role == "provider") or (scratch and role == "application")
+                current = snapshot["memory_current_bytes"]
+                clean = snapshot["clean_file_cache_bytes"] if disk_role else 0
+                values[role] = {"used": current, "limit": limit,
+                    "clean_file_cache_bytes": clean, "guard_used": current-clean,
+                    "kernel_peak_since_start": snapshot["memory_peak_since_container_start_bytes"]}
+                event_names = ("oom", "oom_kill") if disk_role else ("oom", "oom_kill", "max")
+                for key in event_names:
+                    old = baseline_events[role].get(key)
+                    new = snapshot["memory_events"].get(key)
+                    if old is None or new is None or old != new:
+                        raise RuntimeError("Resource limit event: " + role + "/" + key)
+                # A raw lifetime high water mark includes reclaimable file
+                # cache. It is not a suitable emergency trigger for disk-backed roles.
+                peak, old_peak = (snapshot["memory_peak_since_container_start_bytes"],
+                                  initial[role]["memory_peak_since_container_start_bytes"])
+                if (not disk_role and peak is not None and old_peak is not None
+                        and peak > old_peak and peak >= fraction*limit):
+                    raise RuntimeError(f"Provider resource safety stop: {role} kernel peak {peak}/{limit} bytes")
+                constraints = r.memory_constraints(disk_cache=disk)
+                if constraints.get(str(r.path), {}).get("limit") != limit:
+                    raise RuntimeError("Container memory limit changed: " + role)
+                for path, v in constraints.items():
+                    if path != str(r.path):
+                        values["ancestor:" + path] = {**v, "guard_used": v["used"]-v["clean_file_cache_bytes"]}
+            mem = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith(("MemTotal:", "MemAvailable:")):
+                    k, v = line.split(":", 1)
+                    mem[k] = int(v.split()[0])*1024
+            if not 0 < mem.get("MemAvailable", 0) <= mem.get("MemTotal", 0):
+                raise RuntimeError("Missing host memory availability")
+            used = mem["MemTotal"]-mem["MemAvailable"]
+            values["host"] = {"limit": mem["MemTotal"], "used": used, "guard_used": used}
+            for role, v in values.items():
+                if v["guard_used"] >= fraction*v["limit"]:
+                    raise RuntimeError(f"Provider resource safety stop: {role} {v['guard_used']}/{v['limit']} bytes (threshold {fraction})")
+            if disk:
+                values["disk"] = workload.runtime.session.disk_snapshot()
+            return values
+        return observe
 
     def _profile_run(self, language: str, name: str, folder: Path,
                      cases: list[list], n: int, entry: str,
@@ -152,15 +224,13 @@ class FunctionUtilizationRunner(FunctionEnergyRunner):
             folders = {language: root / language for language in names}
             for folder in folders.values():
                 folder.mkdir()
-            (folders["python"] / "function.py").write_text(python_code, encoding="utf-8")
-            (folders["python"] / "PythonEnergyHarness.py").write_text(
-                self._python_harness.read_text(encoding="utf-8"), encoding="utf-8")
-            (folders["go"] / "function.go").write_text(go_code, encoding="utf-8")
-            (folders["go"] / "harness.go").write_text(
-                harness.replace(self._marker, entry), encoding="utf-8")
+            workload = StandaloneWorkload(python_code=python_code, go_code=go_code, go_harness=harness,
+                entry=entry, python_image=self.python_image, go_image=self.go_image,
+                go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go)
+            workload.stage(folders, python_harness=self._python_harness)
             try:
                 self._notify("Preparazione: compilazione Go fuori dal benchmark")
-                self._compile_go(folders["go"])
+                workload.compile_go(folders["go"])
                 self._notify("Preparazione: container Python e Go a 1 CPU / 1 GiB")
                 for language, image in (("python", self.python_image), ("go", self.go_image)):
                     self._launch(names[language], folders[language], image)

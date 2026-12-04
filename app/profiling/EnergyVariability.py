@@ -66,19 +66,27 @@ def summarize_energy_variability(rows: list[dict], *, scaphandre_key: str) -> di
         "rapl_idle_between_w": [(row.get("idle_bracketing") or {}).get("between_one_and_n_w") for row in rows],
         "rapl_idle_after_w": [(row.get("idle_bracketing") or {}).get("after_n_w") for row in rows],
     }
+    provider_brackets = any((row.get("idle_bracketing") or {}).get("method") ==
+                            "provider_separate_idle_brackets_per_point" for row in rows)
+    if provider_brackets:
+        series.pop("rapl_idle_between_w")
+        for name in ("after_one_w", "before_n_w"):
+            series["rapl_idle_" + name] = [(row.get("idle_bracketing") or {}).get(name) for row in rows]
     idle_all = []
     within = []
     for row in rows:
         idle = row.get("idle_bracketing") or {}
-        idle_readings = [idle.get(key) for key in
-                         ("before_one_w", "between_one_and_n_w", "after_n_w")]
+        keys = (("before_one_w", "after_one_w", "before_n_w", "after_n_w")
+                if idle.get("method") == "provider_separate_idle_brackets_per_point"
+                else ("before_one_w", "between_one_and_n_w", "after_n_w"))
+        idle_readings = [idle.get(key) for key in keys]
         idle_all.extend(idle_readings)
         scaph = ((row.get("scaphandre_separate_run") or {})
                  if scaphandre_key == "scaphandre_separate_run"
                  else ((row.get("many") or {}).get("scaphandre") or {}))
         within.append({
             "repetition": row.get("repetition"),
-            "rapl_idle_three_points_w": sample_statistics(idle_readings),
+            ("rapl_idle_four_points_w" if len(keys) == 4 else "rapl_idle_three_points_w"): sample_statistics(idle_readings),
             # La varianza temporale delle potenze viene calcolata dal sampler,
             # senza aggiungere polling RAPL all'interno della finestra EN.
             "scaphandre_power_samples_w": scaph.get("power_sample_statistics_w"),
@@ -122,11 +130,12 @@ def energy_variability_lines(report: dict) -> list[str]:
                          f"var={number(stats.get('sample_variance'))} {unit}, "
                          f"dev.std={number(stats.get('sample_std'))}")
         for rep in dataset.get("within_repetitions", []):
-            idle = rep.get("rapl_idle_three_points_w") or {}
+            four = "rapl_idle_four_points_w" in rep
+            idle = rep.get("rapl_idle_four_points_w" if four else "rapl_idle_three_points_w") or {}
             power = rep.get("scaphandre_power_samples_w") or {}
             lines.append(
                 f"  Replica {rep.get('repetition')}: "
-                f"varianza RAPL idle 3 punti={number(idle.get('sample_variance'))} W^2; "
+                f"varianza RAPL idle {4 if four else 3} punti={number(idle.get('sample_variance'))} W^2; "
                 f"varianza temporale Scaphandre="
                 f"{number(power.get('sample_variance'))} W^2 "
                 f"(n={power.get('count', 0)}, stato={rep.get('scaphandre_status')})")

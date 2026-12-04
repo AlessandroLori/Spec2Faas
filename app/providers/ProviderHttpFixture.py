@@ -128,6 +128,7 @@ class ProviderHttpFixture:
             "python:3.11-alpine", "python", "-I", "/opt/fixture/proxy.py",
         ]
         try:
+            self._started = True  # UUID-owned; remove even on partial start
             launched = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
             if launched.returncode:
                 raise FixtureError("Docker non ha avviato il proxy: " + launched.stderr[-500:])
@@ -142,8 +143,11 @@ class ProviderHttpFixture:
                     return self
                 time.sleep(.1)
             raise FixtureError("Proxy HTTPS non in ascolto nel container")
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as error:
+                exc.add_note(str(error))
             raise
 
     def workload_docker_args(self) -> list[str]:
@@ -159,8 +163,10 @@ class ProviderHttpFixture:
 
     def close(self) -> None:
         if self._started:
-            subprocess.run([self.docker, "rm", "-f", self.container],
-                           capture_output=True, timeout=15, check=False)
+            result = subprocess.run([self.docker, "rm", "-f", self.container],
+                           capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode and "no such container" not in (result.stderr or "").lower():
+                raise FixtureError("Proxy cleanup failed: " + self.container + ": " + (result.stderr or "")[-500:])
             self._started = False
         if self._temp is not None:
             self._temp.cleanup()

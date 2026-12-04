@@ -155,10 +155,15 @@ class ScaphandreSampler:
         self.host_energy_changed_samples = 0
         self.host_energy_unchanged_samples = 0
         self.host_energy_unavailable_samples = 0
+        self._peers = {}
+        self._stopped_at = None
+        self._measurement_window = None
+        self._scrape_bounds = []
 
     @classmethod
     def _identified_power(cls, response: str, container_id: str, name: str,
-                          host_pids: set[int] | None = None) -> tuple[float | None, str | None]:
+                          host_pids: set[int] | None = None, *,
+                          exclude_pids: set[int] | None = None) -> tuple[float | None, str | None]:
         """Attribuisce soltanto metriche con identità certa: label o PID Docker.
 
         Scaphandre 1.0.2 può omettere le etichette Docker su cgroups v2.
@@ -176,6 +181,8 @@ class ScaphandreSampler:
                 continue
             match = re.search(r'pid="(\d+)"', labels)
             pid = int(match.group(1)) if match else None
+            if pid is not None and pid in (exclude_pids or ()):
+                continue
             ids = re.findall(r'container_id="([a-f0-9]+)"', labels)
             names = re.findall(r'container_names="([^"\\]*)"', labels)
             has_container_labels = bool(ids or names)
@@ -225,71 +232,103 @@ class ScaphandreSampler:
                 self.host_energy_changed_samples += 1
         self._previous_host_energy_uj = value
 
-    def _collect(self) -> None:
-        """Associa al campione solo PID del container stabili durante lo scrape.
+    def add_peer(self, role: str, container_id: str, name: str, *, host_pids):
+        """Share one HTTP scrape with persistent auxiliary containers.
 
-        Docker viene interrogato *prima e dopo* l'HTTP: in questo modo
-        l'identità del workload è controllata nello stesso intervallo delle
-        metriche, non solo dopo lo scrape. Il polling rimane esterno a RAPL.
+        Each peer maintains its own identity, coverage and diagnostics. Unlike
+        the application, persistent service PIDs must not be excluded at idle.
+        No second polling thread or second Prometheus request is created.
         """
+        if self._thread is not None or not role or role in self._peers:
+            raise ValueError("Invalid or late Scaphandre peer")
+        if container_id == self.container_id or any(p.container_id == container_id for p in self._peers.values()):
+            raise ValueError("Duplicate Scaphandre container identity")
+        self._peers[role] = ScaphandreSampler(self.url, container_id, name,
+                                               interval=self.interval, host_pids=host_pids)
+
+    def _active_pids(self):
+        return (set(self.host_pids()) - self.exclude_pids
+                if self.host_pids is not None else None)
+
+    def _record_power(self, raw, before, after):
+        self._observe_host_energy(raw)
+        active_pids = before & after if before is not None and after is not None else None
+        if before is not None:
+            if before or after:
+                self.pid_visible_samples += 1
+                self.workload_pids_seen.update(before)
+                self.workload_pids_seen.update(after)
+            else:
+                self.no_workload_pid_samples += 1
+            if active_pids:
+                self.pid_stable_samples += 1
+        value, mode = self._identified_power(raw, self.container_id, self.name, active_pids,
+                                             exclude_pids=self.exclude_pids)
+        if mode:
+            self.identity_modes.add(mode)
+            self.matched_power_samples += 1
+            if value is not None and value > 0:
+                self.positive_power_samples += 1
+        elif active_pids:
+            self.missing_process_metric_samples += 1
+        return value
+
+    def _collect(self) -> None:
+        """One scrape bracketed by PID snapshots for every tracked container."""
+        samplers = [self, *self._peers.values()]
         while not self._stop.is_set():
+            begun = time.monotonic()
+            values = {}
             try:
-                before = (set(self.host_pids()) - self.exclude_pids
-                          if self.host_pids is not None else None)
+                before = {p: p._active_pids() for p in samplers}
                 with urllib.request.urlopen(self.url, timeout=4.0) as response:
                     raw = response.read().decode("utf-8", "replace")
-                after = (set(self.host_pids()) - self.exclude_pids
-                         if self.host_pids is not None else None)
-                self._observe_host_energy(raw)
-                # Il processo deve appartenere al container in entrambi gli
-                # snapshot per evitare attribuzioni di PID riutilizzati.
-                active_pids = (before & after if before is not None and after is not None
-                               else None)
-                if before is not None:
-                    if before or after:
-                        self.pid_visible_samples += 1
-                        self.workload_pids_seen.update(before)
-                        self.workload_pids_seen.update(after)
-                    else:
-                        self.no_workload_pid_samples += 1
-                    if active_pids:
-                        self.pid_stable_samples += 1
-                value, mode = self._identified_power(raw, self.container_id,
-                                                     self.name, active_pids)
-                if mode:
-                    self.identity_modes.add(mode)
-                    self.matched_power_samples += 1
-                    if value is not None and value > 0:
-                        self.positive_power_samples += 1
-                elif active_pids:
-                    self.missing_process_metric_samples += 1
+                after = {p: p._active_pids() for p in samplers}
+                for p in samplers:
+                    values[p] = p._record_power(raw, before[p], after[p])
             except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
-                value = None
-                if len(self.errors) < 5:
-                    self.errors.append(type(exc).__name__)
-            # Non usare misure terminate dopo la fine della finestra del workload.
+                # Refuse the sample if the shared identity observation failed.
+                values = {}
+                for p in samplers:
+                    if len(p.errors) < 5:
+                        p.errors.append(type(exc).__name__)
             if self._stop.is_set():
                 break
-            # Timestamp dopo l'acquisizione: non prima di una chiamata HTTP
-            # che può richiedere una frazione significativa di secondo.
-            self.samples.append((time.monotonic(), value))
+            stamp = time.monotonic()
+            for p in samplers:
+                p.samples.append((stamp, values.get(p)))
+                p._scrape_bounds.append((begun, stamp))
             self._stop.wait(self.interval)
 
     def start(self) -> None:
         """Inizia il campionamento prima del tratto N del benchmark."""
         self.started_at = time.monotonic()
+        for peer in self._peers.values():
+            peer.started_at = self.started_at
         self._stop.clear()
         self._thread = threading.Thread(target=self._collect, daemon=True)
         self._thread.start()
 
-    def stop(self) -> dict:
+    def peer_results(self) -> dict:
+        if self._stopped_at is None:
+            raise RuntimeError("Scaphandre still running")
+        if self._thread is not None and self._thread.is_alive():
+            return {role: {"status": "sampler_thread_not_stopped", "attributed_j": None,
+                           "coverage_fraction": 0.0} for role in self._peers}
+        return {role: {**peer.stop(stopped_at=self._stopped_at, measurement_window=self._measurement_window),
+                       "scope": "persistent_service_total_not_idle_subtracted"}
+                for role, peer in self._peers.items()}
+
+    def stop(self, *, stopped_at: float | None = None, measurement_window=None) -> dict:
         """Termina il monitor e calcola l'energia solo con copertura sufficiente."""
-        stopped_at = time.monotonic()
+        stopped_at = time.monotonic() if stopped_at is None else stopped_at
+        self._stopped_at = stopped_at
+        self._measurement_window = measurement_window
         self._stop.set()
         if self._thread:
             # HTTP (4 s) e i due docker top (5 s l'uno) possono essere lenti.
             # Non leggere liste e statistiche mentre il sampler è in attività.
-            self._thread.join(timeout=16)
+            self._thread.join(timeout=16 + 10 * len(self._peers))
             if self._thread.is_alive():
                 self.errors.append("sampler_thread_not_stopped")
                 return {"status": "sampler_thread_not_stopped", "attributed_j": None,
@@ -299,6 +338,14 @@ class ScaphandreSampler:
                         "diagnostics": {},
                         "note": "La raccolta non si è arrestata entro il timeout."}
         records = self.samples
+        discarded = 0
+        if measurement_window is not None:
+            begin, end = measurement_window
+            if end <= begin or len(self._scrape_bounds) != len(records):
+                raise RuntimeError("Invalid Scaphandre measurement window")
+            records = [row for row, (first, last) in zip(records, self._scrape_bounds)
+                       if first >= begin and last <= end]
+            discarded = len(self.samples) - len(records)
         # Potenza attribuita osservata a intervalli Scaphandre: descrive
         # la variabilita' *temporale* nella finestra EN, non l'incertezza
         # della stima energetica. Non richiede polling o processi aggiuntivi.
@@ -315,6 +362,8 @@ class ScaphandreSampler:
         # come riferimento il tratto primo-ultimo campione.
         total = (stopped_at - self.started_at if self.started_at is not None
                  else records[-1][0] - records[0][0] if len(records) >= 2 else 0.0)
+        if measurement_window is not None:
+            total = end - begin
         fraction = min(1.0, covered / total) if total > 0 else 0.0
         valid = len(records) >= 3 and fraction >= 0.8 and covered >= 1.0
         # Stimiamo i margini non osservati usando la potenza media della
@@ -346,6 +395,9 @@ class ScaphandreSampler:
             "estimation_method": ("mean_observed_power_extrapolated_to_full_window"
                                   if valid else None),
             "sample_count": len(records), "covered_seconds": covered,
+            **({"discarded_outside_measurement_window": discarded,
+                "diagnostic_scope": "all_attempted_scrapes",
+                "window_scope": "docker_exec_action"} if measurement_window is not None else {}),
             "power_sample_statistics_w": power_stats,
             "coverage_fraction": fraction, "errors": list(self.errors),
             "identification_methods": sorted(self.identity_modes),
