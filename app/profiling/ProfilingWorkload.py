@@ -146,6 +146,7 @@ class ProviderWorkload(ProfilingWorkload):
                 "host_reserve_fraction": 1 - p.profiling_emergency_fraction,
                 "disk_backed_s3": self.runtime.service == "s3",
                 "disk_backed_tmp": self.disk_backed_tmp,
+                "application_memory_limit_bytes": self.memory_limit_bytes,
                 "max_invocations": max_invocations}
 
     def storage_inventory(self):
@@ -186,7 +187,7 @@ class ProviderWorkload(ProfilingWorkload):
 
     @property
     def memory_limit_bytes(self):
-        return self.runtime.profile.memory_mib * 1024**2
+        return self.runtime.profile.profiling_memory_limit_mib * 1024**2
 
     @property
     def cases(self):
@@ -234,7 +235,7 @@ class ProviderWorkload(ProfilingWorkload):
         # selection are delegated to the already prepared provider runtime.
         flags = [*self.runtime.runtime_docker_args(), "--read-only", "--cap-drop=ALL",
                  "--security-opt=no-new-privileges", f"--pids-limit={p.pids_limit}",
-                 f"--memory={p.docker_memory}", f"--memory-swap={p.docker_memory}", "--cpus=1",
+                 f"--memory={p.profiling_docker_memory}", f"--memory-swap={p.profiling_docker_memory}", "--cpus=1",
                  "--user", f"{os.getuid()}:{os.getgid()}", "--mount",
                  f"type=bind,src={directory},dst=/work,readonly", "--workdir", "/work"]
         if scratch_volume:
