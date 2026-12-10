@@ -13,8 +13,8 @@ from pathlib import Path, PurePosixPath
 
 from app.providers.ProviderGoSdk import ProviderGoSdk
 from app.providers.ProviderRuntimeProfile import ProviderRuntimeProfile, STANDARD
-from .ExecutionModels import CaseExecution, ExecutionResult
-from .HumanevalCases import PreparedSuite
+from .ExecutionModels import CaseExecution, ExecutionResult, DYNAMIC_OUTPUT_BYTES
+from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 
 
 class DockerGoRunner:
@@ -33,6 +33,7 @@ class DockerGoRunner:
         compile_timeout_seconds: float = 180.0,
         execution_timeout_seconds: float = 60.0,
         max_output_bytes: int = 32 * 1024 * 1024,
+        max_dynamic_output_bytes: int = DYNAMIC_OUTPUT_BYTES,
         go_modules_enabled: bool = False, go_cgo_enabled: bool = False,
         provider_runtime=None,
     ) -> None:
@@ -42,6 +43,8 @@ class DockerGoRunner:
             raise ValueError("I timeout devono essere positivi e finiti")
         if type(max_output_bytes) is not int or max_output_bytes <= 0:
             raise ValueError("Il limite di output deve essere positivo")
+        if type(max_dynamic_output_bytes) is not int or max_dynamic_output_bytes <= 0:
+            raise ValueError("Il limite di output dinamico deve essere positivo")
         if not build_image or not runtime_image or not docker_executable:
             raise ValueError("Immagini e comando Docker devono essere specificati")
         self.enabled = enabled
@@ -51,6 +54,7 @@ class DockerGoRunner:
         self.compile_timeout_seconds = compile_timeout_seconds
         self.execution_timeout_seconds = execution_timeout_seconds
         self.max_output_bytes = max_output_bytes
+        self.max_dynamic_output_bytes = max_dynamic_output_bytes
         self.go_modules_enabled = go_modules_enabled
         self.go_cgo_enabled = go_cgo_enabled
         self.provider_runtime = provider_runtime
@@ -118,7 +122,7 @@ class DockerGoRunner:
 
     def _call_container(
         self, command: list[str], *, name: str, timeout: float,
-        payload: bytes = b"",
+        payload: bytes = b"", output_file=None,
     ) -> tuple[str, int | None, bytes, bytes]:
         """Legge output limitato; non permette stdout illimitato sul processo host."""
         with tempfile.TemporaryFile() as input_file:
@@ -133,6 +137,7 @@ class DockerGoRunner:
                 return "tool_unavailable", None, b"", b""
 
             out, err = bytearray(), bytearray()
+            output_count = 0
             deadline = time.monotonic() + timeout
             with selectors.DefaultSelector() as selector:
                 assert process.stdout is not None and process.stderr is not None
@@ -150,13 +155,30 @@ class DockerGoRunner:
                             selector.unregister(key.fileobj)
                             continue
                         target = key.data
-                        target.extend(data)
-                        if len(out) + len(err) > self.max_output_bytes:
+                        if output_file is not None and target is out:
+                            output_count += len(data)
+                            if output_count + len(err) > self.max_dynamic_output_bytes:
+                                status = "output_limit"
+                                break
+                            try:
+                                output_file.write(data)
+                            except OSError:
+                                status = "sandbox_error"
+                                break
+                        else:
+                            target.extend(data)
+                        limit = self.max_dynamic_output_bytes if output_file is not None else self.max_output_bytes
+                        if output_count + len(out) + len(err) > limit or len(err) > self.max_output_bytes:
                             status = "output_limit"
                             break
                     if status != "ok":
                         break
 
+            if status == "ok" and output_file is not None:
+                try:
+                    output_file.flush()
+                except OSError:
+                    status = "sandbox_error"
             if status != "ok":
                 self._cleanup(name, process)
                 process.stdout.close()
@@ -337,6 +359,39 @@ class DockerGoRunner:
                 writable=False, program=["/work/function_runner"],
             )
             start = time.perf_counter()
+            if suite.comparator == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+                spool = tempfile.TemporaryFile()
+                keep = False
+                try:
+                    status, exit_code, _, stderr = self._call_container(
+                        execute_cmd, name=run_name, timeout=self.execution_timeout_seconds,
+                        payload=requests, output_file=spool)
+                    elapsed = time.perf_counter() - start
+                    if status != "ok":
+                        mapping = {"timeout": "execution_timeout"}
+                        return outcome(mapping.get(status, status), compile_seconds=compile_seconds,
+                            execution_seconds=elapsed, error_message="Limite output dinamico superato" if status == "output_limit" else None)
+                    if exit_code != 0:
+                        return outcome("sandbox_error" if exit_code == 125 else "runtime_error",
+                            compile_seconds=compile_seconds, execution_seconds=elapsed,
+                            error_message=f"Exit code {exit_code}: {stderr.decode('utf-8', 'replace')[:600]}")
+                    try:
+                        cases = CaseExecution.decode_dynamic_records(spool, suite, max_record_bytes=self.max_output_bytes)
+                    except OSError as exc:
+                        return outcome("sandbox_error", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=str(exc)[:400])
+                    except OverflowError as exc:
+                        return outcome("output_limit", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=str(exc)[:400])
+                    except (ValueError, UnicodeError, RecursionError) as exc:
+                        return outcome("protocol_error", compile_seconds=compile_seconds,
+                            execution_seconds=elapsed, error_message=str(exc)[:400])
+                    keep = any(c.raw_output is not None for c in cases)
+                    return outcome("completed", cases=cases, compile_seconds=compile_seconds,
+                                   execution_seconds=elapsed)
+                finally:
+                    if not keep:
+                        spool.close()
             status, exit_code, stdout, stderr = self._call_container(
                 execute_cmd, name=run_name, timeout=self.execution_timeout_seconds,
                 payload=requests,

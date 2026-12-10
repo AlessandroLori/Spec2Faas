@@ -111,10 +111,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Fase 1: richiede al FaaSDeployer MAF il deployment Go, dopo validazione")
     parser.add_argument("--deploy-model", help="Modello Ollama dell'agente FaaSDeployer")
     parser.add_argument("--serverledge-url", help="URL API ServerlEdge (es. http://127.0.0.1:1323)")
-    parser.add_argument("--deploy-go-image", help="Immagine runtime custom presente sul Docker del nodo")
+    parser.add_argument("--deploy-go-image", help="Immagine locale contenente /executor, usata come base per la nuova immagine custom Go")
     parser.add_argument("--deploy-function-name", help="Nome univoco della funzione (opzionale)")
     parser.add_argument("--deploy-memory-mb", type=int, default=256)
     parser.add_argument("--deploy-cpu-demand", type=float, default=1.0)
+    parser.add_argument("--deployer-debug-attempts", type=int, choices=range(31), default=5,
+                        help="Correzioni LLM del deployment dopo il primo tentativo: 0-30 (default: 5)")
     args = parser.parse_args(argv)
     if args.list_prompt_profiles:
         print(profile_help(verbose=args.verbose))
@@ -159,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             deploy_function_name=cfg.deploy_function_name,
             deploy_memory_mb=cfg.deploy_memory_mb,
             deploy_cpu_demand=cfg.deploy_cpu_demand,
+            deployer_debug_attempts=cfg.deployer_debug_attempts,
             prepare_environment=cfg.prepare_environment,
             environment_model=cfg.environment_model,
             environment_max_repairs=cfg.environment_max_repairs,

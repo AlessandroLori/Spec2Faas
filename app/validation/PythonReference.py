@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 
 from app.redataset.Models import FunctionSource, auxiliary_files_sha256
 
-from .HumanevalCases import PreparedSuite
+from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 from .ReFaaSCases import ReFaaSCaseExtractor
 from .SeBSCases import SeBSCaseExtractor
 
@@ -65,7 +65,7 @@ class PythonReferenceRunner:
         is_sebs_derived = (suite.comparator == SeBSCaseExtractor.DERIVED_COMPARATOR
                            and candidate.source_id in SeBSCaseExtractor.SOURCE_IDS)
         if not (is_refaas or is_sebs or is_sebs_derived) and (candidate.source_id != self.SOURCE_ID
-                                           or suite.comparator != self.COMPARATOR):
+                                           or suite.comparator not in (self.COMPARATOR, HumanEvalCaseExtractor.DYNAMIC_COMPARATOR)):
             raise ValueError("Comparatore o origine dei test non supportati")
         entry = suite.entry_point or candidate.entry_point
         if not entry:
@@ -89,6 +89,13 @@ class PythonReferenceRunner:
                      else hashlib.sha256(tests[0].content.encode("utf-8")).hexdigest())
         if test_hash != suite.test_sha256:
             raise ValueError("I test non corrispondono all'hash della suite")
+        if suite.comparator == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+            if suite.validator_code != tests[0].content:
+                raise ValueError("Codice dell'oracolo dinamico diverso dai test originali")
+            HumanEvalCaseExtractor.verify_dynamic_cases(suite)
+            original = HumanEvalCaseExtractor().prepare(source)
+            if original != suite:
+                raise ValueError("Suite dinamica diversa dai casi originali")
         if (suite.auxiliary_sha256 is not None
                 and auxiliary_files_sha256(source.auxiliary_files) != suite.auxiliary_sha256):
             raise ValueError("Hash degli asset locali SeBS non coerente")
@@ -100,7 +107,8 @@ class PythonReferenceRunner:
             "entry_point": entry,
             "cases": [
                 {"case_id": case.case_id, "args": case.args,
-                 "expected": case.expected, "atol": case.atol}
+                 "expected": case.expected, "atol": case.atol,
+                 **({"expected_tuple_paths": paths} if (paths := case.expected_tuple_paths) else {})}
                 for case in suite.cases
             ],
         }

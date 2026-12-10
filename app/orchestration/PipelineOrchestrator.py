@@ -273,6 +273,7 @@ class PipelineOrchestrator:
                   serverledge_url: str | None = None, deploy_go_image: str | None = None,
                   deploy_function_name: str | None = None, deploy_memory_mb: int = 256,
                   deploy_cpu_demand: float = 1.0,
+                  deployer_debug_attempts: int = 5,
                   prepare_environment: bool = False, environment_model: str | None = None,
                   environment_max_repairs: int = 10) -> tuple[dict, Path]:
         if (type(prepare_environment) is not bool or type(environment_max_repairs) is not int
@@ -280,6 +281,8 @@ class PipelineOrchestrator:
             raise ValueError("Configurazione preparazione ambienti non valida")
         # Il provider verra' risolto dai sorgenti per ogni singola funzione.
         # Per un task provider la preparazione dell'ambiente e' automatica.
+        if type(deployer_debug_attempts) is not int or not 0 <= deployer_debug_attempts <= 30:
+            raise ValueError("--deployer-debug-attempts: valore atteso 0-30")
         if deploy_language not in ("none", "go"):
             raise ValueError("Deployment disponibile in questa fase: none oppure go")
         if deploy_language == "go":
@@ -762,9 +765,10 @@ class PipelineOrchestrator:
                     + "_" + uuid.uuid4().hex[:12])
                 report["deployment"] = {
                     "status": "running", "language": "go", "name": name,
-                    "runtime": "custom", "custom_image": deploy_go_image,
+                    "runtime": "custom", "base_runtime_image": deploy_go_image,
                     "model": deploy_model, "serverledge_url": serverledge_url,
                     "memory_mb": deploy_memory_mb, "cpu_demand": deploy_cpu_demand,
+                    "deployer_debug_attempts": deployer_debug_attempts,
                     "go_sha256": sha256_file(go_path),
                     "test_sha256": suite.test_sha256,
                     "total_validated_cases": len(suite.cases),
@@ -781,7 +785,8 @@ class PipelineOrchestrator:
                         entry=entry, suite=suite, directory=directory / "deployment",
                         serverledge_url=serverledge_url, image=deploy_go_image,
                         name=name, memory_mb=deploy_memory_mb, cpu_demand=deploy_cpu_demand,
-                        go_build_environment=(report.get("environment") or {}).get("go"))
+                        go_build_environment=(report.get("environment") or {}).get("go"),
+                        deployer_debug_attempts=deployer_debug_attempts)
                 finally:
                     close = getattr(client, "close", None)
                     if callable(close):
@@ -792,7 +797,7 @@ class PipelineOrchestrator:
                 report["deployment"]["status"] = "completed"
                 report["status"] = "completed_with_warnings" if report["profiling"].get("warnings") else "completed"
                 report["stage"] = "completed"
-                self.progress("ServerlEdge: funzione Go registrata e invocata correttamente: " + name)
+                self.progress("ServerlEdge: funzione Go registrata e invocata correttamente: " + result["name"])
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()
             write_json_atomic(report_path, report)
             return report, report_path
@@ -812,6 +817,15 @@ class PipelineOrchestrator:
             if report.get("stage") == "deployment":
                 report["deployment"]["status"] = "failed"
                 report["deployment"]["error"] = {"type": type(exc).__name__, "message": str(exc)}
+                attempts_path = directory / "deployment_attempts.json"
+                if attempts_path.is_file():
+                    report["deployment"]["deployer_attempts_path"] = str(attempts_path)
+                    try:
+                        trace = json.loads(attempts_path.read_text(encoding="utf-8"))
+                        report["deployment"]["deployer_debug_attempts_used"] = trace["debug_attempts_used"]
+                        report["deployment"]["diagnostic"] = trace.get("final_error")
+                    except (OSError, ValueError, KeyError):
+                        pass
             report["status"] = "failed"
             report["error"] = {"type": type(exc).__name__, "message": str(exc)}
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()

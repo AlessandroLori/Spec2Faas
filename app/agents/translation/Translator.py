@@ -112,13 +112,13 @@ class Translator(Executor):
         self.allow_external_dependencies = allow_external_dependencies
         self.legacy_prompt = legacy_prompt
         self.prompt_variant = prompt_variant
-        self._prompt = (self.LEGACY_SYSTEM_PROMPT if legacy_prompt else self.SYSTEM_PROMPT.replace(
-            "standard library only. ",
-            "standard library whenever practical. External Go modules are permitted "
-            "when needed to preserve the Python function behavior. Import real Go "
-            "module packages, not imaginary packages. Environment preparation "
-            "will vendor third-party dependencies before deterministic testing. ")
-            if allow_external_dependencies else self.SYSTEM_PROMPT)
+        self._prompt = self.LEGACY_SYSTEM_PROMPT if legacy_prompt else self.SYSTEM_PROMPT
+        if allow_external_dependencies:
+            self._prompt = self._prompt.replace(
+                "Produce a single Go source file using package main and the Go "
+                "standard library only. ",
+                "Produce a single Go source file using package main. ",
+            )
         self._prompt = translator_system_prompt(self._prompt, prompt_variant)
 
     @classmethod
@@ -186,6 +186,15 @@ class Translator(Executor):
         """Return the exact system prompt used for this request."""
         system_prompt = self._prompt
         if provider_context:
+            if self.allow_external_dependencies:
+                # Preserve the existing provider contract and its prompt verbatim.
+                base = self.LEGACY_SYSTEM_PROMPT if self.legacy_prompt else self.SYSTEM_PROMPT.replace(
+                    "standard library only. ",
+                    "standard library whenever practical. External Go modules are permitted "
+                    "when needed to preserve the Python function behavior. Import real Go "
+                    "module packages, not imaginary packages. Environment preparation "
+                    "will vendor third-party dependencies before deterministic testing. ")
+                system_prompt = translator_system_prompt(base, self.prompt_variant)
             # Il contratto provider e' per questa richiesta, non per il profilo
             # baseline/format-v1: nessuna modifica alle funzioni senza provider.
             system_prompt = system_prompt.replace(

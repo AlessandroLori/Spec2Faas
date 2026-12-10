@@ -8,8 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .ExecutionModels import CaseExecution, ExecutionResult
-from .HumanevalCases import PreparedSuite
+from .ExecutionModels import CaseExecution, ExecutionResult, DYNAMIC_OUTPUT_BYTES
+from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 
 
 class GoRunner:
@@ -118,6 +118,41 @@ class GoRunner:
                 raise ValueError("La suite contiene input non rappresentabili in JSON") from exc
 
             start = time.perf_counter()
+            if suite.comparator == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+                spool = tempfile.TemporaryFile()
+                keep = False
+                try:
+                    try:
+                        executed = subprocess.run([str(binary)], input=requests.encode("utf-8"),
+                            cwd=directory, stdout=spool, stderr=subprocess.PIPE,
+                            timeout=self.execution_timeout_seconds, check=False)
+                    except subprocess.TimeoutExpired:
+                        return outcome("execution_timeout", compile_seconds=compile_seconds,
+                                       execution_seconds=time.perf_counter() - start)
+                    elapsed = time.perf_counter() - start
+                    if executed.returncode:
+                        return outcome("runtime_error", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=executed.stderr[:600].decode("utf-8", "replace"))
+                    if spool.tell() > DYNAMIC_OUTPUT_BYTES:
+                        return outcome("output_limit", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message="Dynamic output budget exceeded")
+                    try:
+                        cases = CaseExecution.decode_dynamic_records(spool, suite, max_record_bytes=32 * 1024 * 1024)
+                    except OSError as exc:
+                        return outcome("sandbox_error", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=str(exc)[:400])
+                    except OverflowError as exc:
+                        return outcome("output_limit", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=str(exc)[:400])
+                    except (ValueError, UnicodeError, RecursionError) as exc:
+                        return outcome("protocol_error", compile_seconds=compile_seconds,
+                                       execution_seconds=elapsed, error_message=str(exc)[:400])
+                    keep = any(c.raw_output is not None for c in cases)
+                    return outcome("completed", cases=cases, compile_seconds=compile_seconds,
+                                   execution_seconds=elapsed)
+                finally:
+                    if not keep:
+                        spool.close()
             try:
                 executed = subprocess.run(
                     [str(binary)], input=requests,

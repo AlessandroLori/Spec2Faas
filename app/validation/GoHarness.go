@@ -38,9 +38,26 @@ func invoke(req request) (resp response) {
         return
     }
     signature := targetFunction.Type()
-    if signature.IsVariadic() || signature.NumIn() != len(req.Args) || signature.NumOut() != 1 {
-        resp.Error = "firma Go non supportata: sono richiesti argomenti fissi e un solo output"
+    if signature.IsVariadic() || signature.NumIn() != len(req.Args) || signature.NumOut() == 0 {
+        resp.Error = "firma Go non supportata: sono richiesti argomenti fissi e almeno un output"
         return
+    }
+
+    // A trailing error is the Go error channel, not a component of the result.
+    // Reject ambiguous error positions before calling the function.
+    outputCount := signature.NumOut()
+    hasError := false
+    if outputCount > 1 {
+        errorType := reflect.TypeOf((*error)(nil)).Elem()
+        for i := 0; i < outputCount; i++ {
+            if signature.Out(i).Implements(errorType) {
+                if i != outputCount-1 {
+                    resp.Error = "firma Go non supportata: error deve essere l'ultimo output"
+                    return
+                }
+                hasError = true
+            }
+        }
     }
 
     args := make([]reflect.Value, len(req.Args))
@@ -54,7 +71,28 @@ func invoke(req request) (resp response) {
         args[index] = holder.Elem()
     }
 
-    result := targetFunction.Call(args)[0].Interface()
+    results := targetFunction.Call(args)
+    if hasError {
+        // Interface() returns nil for a nil error interface; a direct type
+        // assertion on that nil interface would panic.
+        if failure := results[len(results)-1].Interface(); failure != nil {
+            resp.Error = fmt.Sprintf("errore restituito dalla funzione Go: %v", failure)
+            return
+        }
+        results = results[:len(results)-1]
+    }
+    // Preserve the single-result protocol; multiple data results are an
+    // ordered JSON array, just like a Python tuple represented across JSON.
+    var result interface{}
+    if len(results) == 1 {
+        result = results[0].Interface()
+    } else {
+        values := make([]interface{}, len(results))
+        for i, value := range results {
+            values[i] = value.Interface()
+        }
+        result = values
+    }
     // Verifica che l'output possa attraversare il protocollo JSON.
     if _, err := json.Marshal(result); err != nil {
         resp.Error = fmt.Sprintf("output non serializzabile: %v", err)

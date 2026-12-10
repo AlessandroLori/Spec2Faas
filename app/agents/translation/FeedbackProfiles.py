@@ -7,6 +7,8 @@ puo' soltanto aggiungere un caso verificato; non effettua rollback/checkpoint.
 from dataclasses import replace
 from typing import Any
 
+from app.validation.HumanevalCases import HumanEvalCaseExtractor
+
 
 class FeedbackProfiles:
     """Selezione deterministica e limitata di evidenze per il Debugger linear."""
@@ -20,6 +22,10 @@ class FeedbackProfiles:
             return None
         if len(execution.cases) != len(suite.cases):
             return None
+        if getattr(suite, "comparator", None) == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+            verdicts = comparator.dynamic_case_verdicts(suite, execution)
+            return (tuple(c.case_id for c in suite.cases if verdicts[c.case_id][0]),
+                    tuple(c.case_id for c in suite.cases if not verdicts[c.case_id][0]))
         passed, failed = [], []
         for expected, observed in zip(suite.cases, execution.cases):
             if expected.case_id != observed.case_id:
@@ -41,7 +47,13 @@ class FeedbackProfiles:
         """Categoria semplice e riproducibile, non un classificatore LLM."""
         if observed.status != "returned":
             return (observed.status, (observed.error_message or "")[:180])
-        return ("returned", type(expected.expected).__name__, type(observed.value).__name__)
+        return ("returned", type(expected.expected).__name__, (getattr(observed, "output_type", None) or type(observed.value).__name__))
+
+    @staticmethod
+    def _expected_line(suite, expected, json_short):
+        if getattr(suite, "comparator", None) == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+            return "Expected behavior: original ref_func and assertion; no literal expected value."
+        return f"Expected output: {json_short(expected.expected, 320)}"
 
     @classmethod
     def _excerpt(cls, suite, execution, case_id: str, json_short) -> str:
@@ -49,11 +61,13 @@ class FeedbackProfiles:
         if item is None:
             return ""
         expected, observed = item
+        excerpt = (observed.output_excerpt(json_short, 320) if getattr(observed, "raw_output", None) is not None
+                   else json_short(observed.value, 320))
         detail = (
             f"Case ID: {case_id}\n"
             f"Input arguments: {json_short(expected.args, 320)}\n"
-            f"Expected output: {json_short(expected.expected, 320)}\n"
-            f"Actual output: {json_short(observed.value, 320)}\n"
+            f"{cls._expected_line(suite, expected, json_short)}\n"
+            f"Actual output: {excerpt}\n"
             f"Execution status: {observed.status}"
         )
         if observed.error_message:
@@ -105,7 +119,7 @@ class FeedbackProfiles:
             addition = (
                 f"Case ID: {case_id}\n"
                 f"Input arguments: {json_short(expected.args, 320)}\n"
-                f"Expected output: {json_short(expected.expected, 320)}\n"
+                f"{cls._expected_line(suite, expected, json_short)}\n"
                 "Status: PASSED in the CURRENT tested Go revision."
             )
             return baseline + "\n\nPREVIOUSLY FIXED CASE (do not regress this behavior):\n" + addition[:cls.MAX_ADDITION_CHARS]

@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import json
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +25,28 @@ class PreparedCase:
     expected: Any
     atol: float
 
+    @property
+    def expected_tuple_paths(self) -> tuple[tuple[int | str, ...], ...]:
+        """Percorsi delle tuple nel risultato originale (anche annidate).
+
+        Gli array JSON non distinguono tuple e liste. I percorsi sono metadata
+        del solo oracolo Python, non sono input del candidato Go.
+        """
+        paths = []
+
+        def visit(value, path):
+            if isinstance(value, tuple):
+                paths.append(path)
+            if isinstance(value, (tuple, list)):
+                for index, item in enumerate(value):
+                    visit(item, (*path, index))
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    visit(item, (*path, key))
+
+        visit(self.expected, ())
+        return tuple(paths)
+
 
 @dataclass(frozen=True, slots=True)
 class PreparedSuite:
@@ -39,7 +62,7 @@ class PreparedSuite:
     # HumanEval usa un file test; ReFaaS usa più coppie JSON per funzione.
     test_paths: tuple[str, ...] = ()
     entry_point: str | None = None
-    # Solo per i test originali SeBS: codice del validatore attestato dall'hash.
+    # Codice dell'oracolo originale attestato dall'hash (SeBS / HumanEval dinamico).
     validator_code: str | None = None
     # Per un porting Python->Go si usano le aspettative dell'origine Python.
     validator_reference_language: str | None = None
@@ -59,13 +82,14 @@ def original_python_test_source(source: FunctionSource, suite: PreparedSuite) ->
 
 
 class HumanEvalCaseExtractor:
-    """Estrae test HumanEval+ con risultati letterali senza eseguire Python."""
+    """Estrae casi HumanEval+ letterali o con oracolo originale, senza eseguirli."""
 
     SOURCE_ID = "spec2faas-humanevalplus-164"
     COMPARATOR = "humaneval_plus_assertion"
+    DYNAMIC_COMPARATOR = "humaneval_plus_reference_oracle"
 
     def prepare(self, source: FunctionSource) -> PreparedSuite:
-        """Accetta solo il formato input/output esplicito verificato nel corpus."""
+        """Accetta i formati originali riconosciuti, senza eseguire Python."""
         candidate = source.candidate
         if candidate.source_id != self.SOURCE_ID:
             raise ValueError("L'estrattore accetta soltanto sorgenti HumanEval+")
@@ -94,7 +118,7 @@ class HumanEvalCaseExtractor:
                         raise UnsupportedTestFormat("nonliteral_test_data") from exc
 
         if "results" not in assignments:
-            raise UnsupportedTestFormat("reference_generated_expected")
+            return self._prepare_dynamic(source, tree, check, assignments)
         if "inputs" not in assignments:
             raise UnsupportedTestFormat("missing_inputs")
 
@@ -105,7 +129,7 @@ class HumanEvalCaseExtractor:
             raise UnsupportedTestFormat("invalid_test_data_length")
 
         atol = self._read_comparator(check)
-        if not self._json_value(inputs) or not self._json_value(results):
+        if not self._json_value(inputs) or not self._json_value(results, allow_tuples=True):
             raise UnsupportedTestFormat("non_json_value")
         if any(not isinstance(args, list) for args in inputs):
             raise UnsupportedTestFormat("unsupported_argument_structure")
@@ -129,8 +153,66 @@ class HumanEvalCaseExtractor:
             cases=cases,
         )
 
+    def _prepare_dynamic(self, source, tree, check, assignments) -> PreparedSuite:
+        cases = self._dynamic_cases(tree, check, assignments.get("inputs"))
+        candidate, test = source.candidate, source.tests[0]
+        return PreparedSuite(
+            candidate_id=candidate.candidate_id, task_id=candidate.source_task_id,
+            source_sha256=candidate.source_sha256, test_path=test.path,
+            test_sha256=hashlib.sha256(test.content.encode("utf-8")).hexdigest(),
+            comparator=self.DYNAMIC_COMPARATOR, cases=cases, validator_code=test.content,
+        )
+
+    @classmethod
+    def _dynamic_cases(cls, tree, check, inputs) -> tuple[PreparedCase, ...]:
+        """Formato ref_func originale con casi indipendenti e input immutabili.
+
+        Non e' un interprete Python generale: l'assegnazione letterale e il ciclo
+        devono corrispondere al contratto riconosciuto. La suite non contiene gli
+        output attesi: essi sono calcolati dal worker in fase di verifica.
+        """
+        template = ast.parse("def check(candidate):\n    inputs = []\n    pass\n").body[0]
+        if (len(check.body) != 2 or not isinstance(check.body[0], ast.Assign)
+                or ast.dump(check.args) != ast.dump(template.args)
+                or len(check.body[0].targets) != 1
+                or ast.dump(check.body[0].targets[0]) != ast.dump(template.body[0].targets[0])
+                or not isinstance(check.body[1], ast.For) or check.decorator_list):
+            raise UnsupportedTestFormat("unsupported_dynamic_assertion")
+        atol = cls._read_comparator(check, dynamic=True)
+        for name in ("ref_func", "assertion"):
+            if sum(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body) != 1:
+                raise UnsupportedTestFormat("reference_generated_expected")
+        if not isinstance(inputs, list) or not inputs or not cls._json_value(inputs):
+            raise UnsupportedTestFormat("non_json_value")
+        if any(not isinstance(args, list) or any(type(arg) not in
+                (str, int, float, bool, type(None)) for arg in args) for args in inputs):
+            raise UnsupportedTestFormat("unsupported_dynamic_argument_structure")
+        return tuple(PreparedCase(f"case_{i:06d}", tuple(args), None, atol)
+                     for i, args in enumerate(inputs, 1))
+
+    @classmethod
+    def verify_dynamic_cases(cls, suite: PreparedSuite) -> None:
+        """Attesta anche le sottosuite (profiling/deploy), senza eseguire test."""
+        if (suite.comparator != cls.DYNAMIC_COMPARATOR or suite.validator_code is None
+                or hashlib.sha256(suite.validator_code.encode("utf-8")).hexdigest() != suite.test_sha256):
+            raise ValueError("Hash dell'oracolo dinamico originale non coerente")
+        tree = ast.parse(suite.validator_code)
+        checks = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"]
+        if len(checks) != 1 or not checks[0].body or not isinstance(checks[0].body[0], ast.Assign):
+            raise UnsupportedTestFormat("unsupported_check_function")
+        inputs = ast.literal_eval(checks[0].body[0].value)
+        original = cls._dynamic_cases(tree, checks[0], inputs)
+        by_id = {case.case_id: case for case in original}
+        # JSON encoding distinguishes e.g. true and 1, unlike Python equality.
+        if (not suite.cases or len({c.case_id for c in suite.cases}) != len(suite.cases)
+                or any(c.case_id not in by_id or c.expected is not None
+                       or c.atol != by_id[c.case_id].atol
+                       or json.dumps(c.args, allow_nan=False) != json.dumps(by_id[c.case_id].args, allow_nan=False)
+                       for c in suite.cases)):
+            raise ValueError("Casi dell'oracolo dinamico diversi dai test originali")
+
     @staticmethod
-    def _read_comparator(check: ast.FunctionDef) -> float:
+    def _read_comparator(check: ast.FunctionDef, *, dynamic: bool = False) -> float:
         """Verifica che il ciclo usi esattamente assertion(candidate(*inp), exp, atol)."""
         loops = [node for node in check.body if isinstance(node, ast.For)]
         if len(loops) != 1:
@@ -150,6 +232,8 @@ class HumanEvalCaseExtractor:
 
         # Il confronto strutturale evita di interpretare cicli di test arbitrari.
         template = ast.parse(
+            "for i, inp in enumerate(inputs):\n"
+            "    assertion(candidate(*inp), ref_func(*inp), 0)\n" if dynamic else
             "for i, (inp, exp) in enumerate(zip(inputs, results)):\n"
             "    assertion(candidate(*inp), exp, 0)\n"
         ).body[0]
@@ -159,17 +243,17 @@ class HumanEvalCaseExtractor:
         return float(atol)
 
     @classmethod
-    def _json_value(cls, value: Any) -> bool:
-        """Rifiuta strutture Python che JSON trasformerebbe o perderebbe."""
+    def _json_value(cls, value: Any, *, allow_tuples: bool = False) -> bool:
+        """Ammette tuple solo quando il chiamante ne conserva i tipi originali."""
         if value is None or type(value) in (str, int, bool):
             return True
         if type(value) is float:
             return math.isfinite(value)
-        if type(value) is list:
-            return all(cls._json_value(item) for item in value)
+        if type(value) is list or (allow_tuples and type(value) is tuple):
+            return all(cls._json_value(item, allow_tuples=allow_tuples) for item in value)
         if type(value) is dict:
             return all(
-                type(key) is str and cls._json_value(item)
+                type(key) is str and cls._json_value(item, allow_tuples=allow_tuples)
                 for key, item in value.items()
             )
         return False

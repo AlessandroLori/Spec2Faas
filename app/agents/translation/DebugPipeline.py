@@ -12,6 +12,7 @@ from app.agents.EnvironmentPreparation import (
 )
 from app.validation.ExecutionModels import ExecutionResult
 from app.validation.OutputComparator import ComparisonResult
+from app.validation.HumanevalCases import HumanEvalCaseExtractor
 from app.validation.SeBSCases import SeBSCaseExtractor
 from app.validation.ReFaaSCases import ReFaaSCaseExtractor
 
@@ -121,6 +122,9 @@ class DebugPipeline:
             return None
         if len(execution.cases) != len(suite.cases):
             raise ValueError("Esiti Go non allineati alla suite originale")
+        if getattr(suite, "comparator", None) == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+            verdicts = comparator.dynamic_case_verdicts(suite, execution)
+            return tuple(case.case_id for case in suite.cases if verdicts[case.case_id][0])
         passed = []
         for expected, observed in zip(suite.cases, execution.cases):
             if expected.case_id != observed.case_id:
@@ -284,10 +288,12 @@ class DebugPipeline:
                             lines.append("Original SeBS generator and validator (read-only):\n" +
                                          (validator if len(validator) <= 9500 else
                                           validator[:9500] + "\n[validator truncated]"))
+                    elif getattr(suite, "comparator", None) == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+                        lines.append("Expected behavior: original ref_func and assertion; no literal expected value.")
                     else:
                         lines.append("Expected output: " + cls._json_short(expected.expected))
                 if observed is not None:
-                    lines += ["Actual output: " + cls._json_short(observed.value),
+                    lines += ["Actual output: " + observed.output_excerpt(cls._json_short),
                               "Execution status: " + observed.status]
                     if observed.error_message:
                         lines.append("Runtime detail: " + observed.error_message[:1200])
@@ -605,10 +611,13 @@ class DebugPipeline:
                 expected = next((c for c in suite.cases if c.case_id == case_id), None)
                 observed = next((c for c in execution.cases if c.case_id == case_id), None) if execution else None
                 if expected is not None:
-                    lines += ["Input arguments: " + cls._json_short(expected.args),
-                              "Expected output: " + cls._json_short(expected.expected)]
+                    lines.append("Input arguments: " + cls._json_short(expected.args))
+                    if getattr(suite, "comparator", None) == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR:
+                        lines.append("Expected behavior: original ref_func and assertion; no literal expected value.")
+                    else:
+                        lines.append("Expected output: " + cls._json_short(expected.expected))
                 if observed is not None:
-                    lines += ["Actual output: " + cls._json_short(observed.value),
+                    lines += ["Actual output: " + observed.output_excerpt(cls._json_short),
                               "Execution status: " + observed.status]
                     if observed.error_message:
                         lines.append("Runtime detail: " + observed.error_message[:1200])

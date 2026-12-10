@@ -394,6 +394,10 @@ async def run_once(
     debugger_version = (TranslationDebugger.LEGACY_PROMPT_VERSION if debug_strategy == "linear"
                         else (TranslationDebugger.DEPENDENCY_PROMPT_VERSION if manager is not None
                               else TranslationDebugger.PROMPT_VERSION))
+    if manager is not None and provider_runtime is None:
+        # Distinguish the changed system text without adding CLI prompt profiles.
+        translator_version += "-dependency-neutral"
+        debugger_version += "-dependency-neutral"
     if prompt_translator != "baseline":
         translator_version += "+" + prompt_translator
     if prompt_debugger != "baseline":

@@ -13,7 +13,6 @@ import (
 )
 
 var functionTarget = reflect.ValueOf(__REDATASET_ENTRY_POINT__)
-var errorType = reflect.TypeOf((*error)(nil)).Elem()
 
 func runServerledgeFunction() error {
     paramsFile := os.Getenv("PARAMS_FILE")
@@ -38,11 +37,22 @@ func runServerledgeFunction() error {
         return fmt.Errorf("args non e' un array JSON: %w", err)
     }
     signature := functionTarget.Type()
-    if signature.IsVariadic() || signature.NumIn() != len(argsJSON) || signature.NumOut() < 1 || signature.NumOut() > 2 {
+    if signature.IsVariadic() || signature.NumIn() != len(argsJSON) || signature.NumOut() == 0 {
         return errors.New("firma Go non compatibile con la chiamata posizionale")
     }
-    if signature.NumOut() == 2 && !signature.Out(1).Implements(errorType) {
-        return errors.New("la seconda risposta Go non implementa error")
+    // Keep the result contract identical to GoHarness.go (validation/profiling).
+    outputCount := signature.NumOut()
+    hasError := false
+    if outputCount > 1 {
+        errorType := reflect.TypeOf((*error)(nil)).Elem()
+        for i := 0; i < outputCount; i++ {
+            if signature.Out(i).Implements(errorType) {
+                if i != outputCount-1 {
+                    return errors.New("firma Go non supportata: error deve essere l'ultimo output")
+                }
+                hasError = true
+            }
+        }
     }
     args := make([]reflect.Value, len(argsJSON))
     for i, raw := range argsJSON {
@@ -52,13 +62,24 @@ func runServerledgeFunction() error {
         }
         args[i] = holder.Elem()
     }
-    result := functionTarget.Call(args)
-    if len(result) == 2 {
-        if resultError := result[1].Interface().(error); resultError != nil {
-            return resultError
+    results := functionTarget.Call(args)
+    if hasError {
+        if failure := results[len(results)-1].Interface(); failure != nil {
+            return fmt.Errorf("errore restituito dalla funzione Go: %v", failure)
         }
+        results = results[:len(results)-1]
     }
-    encoded, err := json.Marshal(result[0].Interface())
+    var result interface{}
+    if len(results) == 1 {
+        result = results[0].Interface()
+    } else {
+        values := make([]interface{}, len(results))
+        for i, value := range results {
+            values[i] = value.Interface()
+        }
+        result = values
+    }
+    encoded, err := json.Marshal(result)
     if err != nil {
         return fmt.Errorf("output non serializzabile: %w", err)
     }

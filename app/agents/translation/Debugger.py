@@ -87,12 +87,13 @@ class TranslationDebugger(Executor):
         self.allow_external_dependencies = allow_external_dependencies
         self.legacy_prompt = legacy_prompt
         self.prompt_variant = prompt_variant
-        self._system_prompt = (self.LEGACY_SYSTEM_PROMPT if legacy_prompt else self.SYSTEM_PROMPT.replace(
-            "using only the standard "
-            "library and no unused imports. ",
-            "using the standard library or real external Go modules when necessary "
-            "and no unused imports. Environment preparation manages the modules. ")
-            if allow_external_dependencies else self.SYSTEM_PROMPT)
+        self._system_prompt = self.LEGACY_SYSTEM_PROMPT if legacy_prompt else self.SYSTEM_PROMPT
+        if allow_external_dependencies:
+            self._system_prompt = self._system_prompt.replace(
+                "Return a single compilable Go file with package main, using only the standard "
+                "library and no unused imports. ",
+                "Return a single compilable Go file with package main and no unused imports. ",
+            )
         self._system_prompt = debugger_system_prompt(self._system_prompt, prompt_variant)
 
     @staticmethod
@@ -218,6 +219,13 @@ class TranslationDebugger(Executor):
         """Return the exact system prompt used for this request."""
         system_prompt = self._system_prompt
         if provider_context:
+            if self.allow_external_dependencies:
+                # Preserve the existing provider contract and its prompt verbatim.
+                base = self.LEGACY_SYSTEM_PROMPT if self.legacy_prompt else self.SYSTEM_PROMPT.replace(
+                    "using only the standard library and no unused imports. ",
+                    "using the standard library or real external Go modules when necessary "
+                    "and no unused imports. Environment preparation manages the modules. ")
+                system_prompt = debugger_system_prompt(base, self.prompt_variant)
             # Il vincolo originale resta identico per ogni richiesta senza provider.
             system_prompt = system_prompt.replace(
                 "using only the standard library and no unused imports. ",
