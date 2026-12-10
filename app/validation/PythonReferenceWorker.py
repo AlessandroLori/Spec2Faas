@@ -123,7 +123,7 @@ def _compare_dynamic_outputs(payload):
             reference, assertion = _dynamic_oracle(payload["tests"])
             for case in payload["cases"]:
                 expected = reference(*copy.deepcopy(case["args"]))
-                if payload["language"] == "go":
+                if payload["language"] == "go" or payload.get("json_transport", False):
                     expected = _json_expected(expected)
                 try:
                     assertion(case["execution"]["value"] if "execution" in case else case["actual"],

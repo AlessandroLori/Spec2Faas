@@ -444,7 +444,10 @@ class FunctionEnergyRunner:
                 code_sha256="0" * 64, status="completed",
                 cases=(CaseExecution(matches[0].case_id, "returned", value),),
                 compile_seconds=0.0, execution_seconds=0.0)
-            verified = comparator.compare(tested_suite, execution)
+            # Entrambi i risultati provengono dal protocollo JSON-lines.
+            # Non si tratta di una verifica dei tipi Python nativi: quella
+            # rimane nella baseline originale, eseguita prima del profiling.
+            verified = comparator.compare(tested_suite, execution, json_transport=True)
             if not verified.passed:
                 raise RuntimeError(
                     f"Preflight {language}: test originale {validation_case_id} non superato: "

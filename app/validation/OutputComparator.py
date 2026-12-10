@@ -37,8 +37,13 @@ class OutputComparator:
 
     COMPARATOR = "humaneval_plus_assertion"
 
-    def compare(self, suite: PreparedSuite, result: ExecutionResult) -> ComparisonResult:
-        """Confronta ogni output senza eseguire il codice della funzione."""
+    def compare(self, suite: PreparedSuite, result: ExecutionResult, *,
+                json_transport: bool = False) -> ComparisonResult:
+        """Confronta gli output; json_transport indica valori passati per JSON.
+
+        Solo per HumanEval+ il trasporto JSON rende tuple e liste indistinguibili.
+        La baseline Python nativa conserva il contratto originale.
+        """
         is_dynamic = suite.comparator == HumanEvalCaseExtractor.DYNAMIC_COMPARATOR
         is_refaas = suite.comparator == ReFaaSCaseExtractor.COMPARATOR
         is_sebs = suite.comparator == SeBSCaseExtractor.COMPARATOR
@@ -57,7 +62,7 @@ class OutputComparator:
             raise ValueError("Numero di risultati diverso dal numero di casi")
 
         if is_dynamic:
-            verdicts = self.dynamic_case_verdicts(suite, result)
+            verdicts = self.dynamic_case_verdicts(suite, result, json_transport=True) if json_transport else self.dynamic_case_verdicts(suite, result)
             for index, (case, actual) in enumerate(zip(suite.cases, result.cases)):
                 if actual.status != "returned":
                     return ComparisonResult(suite.candidate_id, "execution_error", len(suite.cases),
@@ -85,7 +90,8 @@ class OutputComparator:
             else:
                 equivalent = (self._equivalent_refaas(actual.value, case.expected) if is_refaas
                               else self._equivalent_derived(actual.value, case.expected)
-                              if is_sebs_derived else self._equivalent(actual.value, case, language=result.language))
+                              if is_sebs_derived else self._equivalent(actual.value, case, language=result.language,
+                                                    json_transport=json_transport))
             if not equivalent:
                 return ComparisonResult(
                     candidate_id=suite.candidate_id,
@@ -98,7 +104,8 @@ class OutputComparator:
         return ComparisonResult(suite.candidate_id, "passed", len(suite.cases),
                                 len(suite.cases))
 
-    def dynamic_case_verdicts(self, suite: PreparedSuite, result: ExecutionResult) -> dict:
+    def dynamic_case_verdicts(self, suite: PreparedSuite, result: ExecutionResult, *,
+                              json_transport: bool = False) -> dict:
         """Esegue l'oracolo originale in un worker per batch, non uno per caso.
 
         Errori del worker/oracolo non sono errori funzionali della traduzione.
@@ -146,7 +153,7 @@ class OutputComparator:
             if batch:
                 yield batch, encoded
         header = json.dumps({"mode": "compare_dynamic_outputs", "tests": suite.validator_code,
-                             "language": result.language}, ensure_ascii=False)
+                             "language": result.language, "json_transport": json_transport}, ensure_ascii=False)
         for batch, encoded in batches():
             payload = header[:-1] + ',"cases":[' + ",".join(encoded) + "]}"
             with tempfile.TemporaryDirectory(prefix="redataset_oracle_") as workdir:
@@ -254,13 +261,14 @@ class OutputComparator:
         return False
 
     @classmethod
-    def _equivalent(cls, actual: Any, case: PreparedCase, *, language: str = "go") -> bool:
+    def _equivalent(cls, actual: Any, case: PreparedCase, *, language: str = "go",
+                    json_transport: bool = False) -> bool:
         """Usa uguaglianza Python e, quando previsto, np.allclose."""
         expected = case.expected
-        # Il contratto Go trasporta le tuple Python come array JSON, anche
-        # annidate. Non si trasformano gli output Python nella baseline.
+        # Go e il preflight serializzato trasportano le tuple come array JSON,
+        # anche annidate. La baseline Python nativa non cambia.
         # L'atteso originale rimane tipizzato in PreparedCase.
-        if language == "go" and case.expected_tuple_paths:
+        if (language == "go" or json_transport) and case.expected_tuple_paths:
             expected = json.loads(json.dumps(expected, allow_nan=False))
         exact = actual == expected
         if exact:
