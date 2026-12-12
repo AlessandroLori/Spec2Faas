@@ -18,7 +18,7 @@ from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 
 
 class DockerGoRunner:
-    """Compila ed esegue Go in container senza accesso alla rete o all'host."""
+    """Compila Go offline; il runtime accede solo alle dipendenze isolate autorizzate."""
 
     _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z", re.ASCII)
     _ENTRY_MARKER = "__REDATASET_ENTRY_POINT__"
@@ -35,7 +35,7 @@ class DockerGoRunner:
         max_output_bytes: int = 32 * 1024 * 1024,
         max_dynamic_output_bytes: int = DYNAMIC_OUTPUT_BYTES,
         go_modules_enabled: bool = False, go_cgo_enabled: bool = False,
-        provider_runtime=None,
+        provider_runtime=None, http_fixture=None,
     ) -> None:
         if any(not math.isfinite(t) or t <= 0 for t in (
             compile_timeout_seconds, execution_timeout_seconds,
@@ -57,7 +57,10 @@ class DockerGoRunner:
         self.max_dynamic_output_bytes = max_dynamic_output_bytes
         self.go_modules_enabled = go_modules_enabled
         self.go_cgo_enabled = go_cgo_enabled
+        if provider_runtime is not None and http_fixture is not None:
+            raise ValueError("Cloud runtime and standalone HTTP fixture are mutually exclusive")
         self.provider_runtime = provider_runtime
+        self.http_fixture = http_fixture
         profile = getattr(provider_runtime, "profile", STANDARD)
         self.profile = profile if isinstance(profile, ProviderRuntimeProfile) else STANDARD
         image = getattr(provider_runtime, "go_runtime_image", None)
@@ -79,8 +82,10 @@ class DockerGoRunner:
         command = [
             self.docker_executable, "run", "--rm", "--pull=never",
             "--name", name,
-            *(["--network=none"] if writable or self.provider_runtime is None
-              else self.provider_runtime.runtime_docker_args()),
+            *(["--network=none"] if writable else
+              self.http_fixture.workload_docker_args() if self.http_fixture is not None else
+              self.provider_runtime.runtime_docker_args() if self.provider_runtime is not None else
+              ["--network=none"]),
             "--read-only",
             "--cap-drop=ALL", "--security-opt=no-new-privileges",
             f"--pids-limit={profile.pids_limit}", f"--memory={profile.docker_memory}",
@@ -300,6 +305,8 @@ class DockerGoRunner:
         if not suite.cases or len({c.case_id for c in suite.cases}) != len(suite.cases):
             raise ValueError("La suite è vuota o contiene ID duplicati")
 
+        if self.http_fixture is not None:
+            self.http_fixture.verify_suite(suite)
         code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
 
         def outcome(status, *, cases=(), compile_seconds=0.0, execution_seconds=0.0, error_message=None):

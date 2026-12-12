@@ -277,3 +277,181 @@ class ProviderWorkload(ProfilingWorkload):
                 "application_tmp": {"mode": "persistent_private_volume" if self.disk_backed_tmp else "tmpfs",
                                     "tmpfs_mib": None if self.disk_backed_tmp else self.runtime.profile.tmpfs_mib},
                 "profiling_enabled": False}
+
+
+class HttpFixtureWorkload(StandaloneWorkload):
+    """Standalone HTTPS dependency; use the shared auxiliary-container timer.
+
+    Admit reviewed, fully revalidated GET workloads, not arbitrary URLs or
+    unaudited stateful translations. No cloud session or SDK is needed.
+    """
+
+    # Same explicit continuous-workload admission policy as ProviderWorkload.
+    # The reviewed f09 reference and final LLM revision perform one GET each.
+    PROFILE_IDENTITIES = {
+        "ReFaaS/f09": (
+            "6e8c68409f5e39155b1d6a2e18e423b6f74e60549d1814cf51d7c13d425d9a93",
+            "81da411e4500abe6de8b1da27c32eb3eaaec7cb253ac56c12a182d663fc2b568",
+            "c510a2b836623d519d83f98f8505cfe0f78abea67f1012eb83ece49cd87791a4",
+        ),
+    }
+    preflight_method = "original_test_oracle"
+
+    @classmethod
+    def check_profile_configuration(cls, task_id, *, calibration_mode, invocations,
+                                    max_invocations, repetitions):
+        if (calibration_mode != "timer" or task_id not in cls.PROFILE_IDENTITIES
+                or not 2 <= invocations <= max_invocations <= 10_000_000
+                or not 1 <= repetitions <= 20):
+            raise ValueError("HTTP profiling requires timer, reviewed workload, 2..10000000 calls, 1..20 replicas")
+
+    @classmethod
+    def verify_identity(cls, suite, go_sha256):
+        if cls.PROFILE_IDENTITIES.get(suite.task_id) != (
+                suite.source_sha256, suite.test_sha256, go_sha256):
+            raise ValueError("HTTP timer: identita' del workload non attestata")
+
+    @staticmethod
+    def capture_case_id(fixture):
+        return Path(fixture.validation_identity()["test_path"]).name
+
+    def __init__(self, *, fixture, suite, python_path: Path, go_path: Path,
+                 revalidation: dict, environment: dict, case_id: str,
+                 go_gomaxprocs: int = 1):
+        from app.validation.DockerGoRunner import DockerGoRunner
+        fixture.verify_suite(suite)
+        if not fixture.profile_audit:
+            raise ValueError("HTTP workload requires an audited fixture session")
+        fixture.workload_docker_args()  # require live, isolated fixture
+        self.fixture = fixture
+        self.docker = fixture.docker
+        self.suite = suite
+        self.case_id = case_id
+        matches = [c for c in suite.cases if c.case_id == case_id]
+        if len(matches) != 1 or case_id != self.capture_case_id(fixture):
+            raise ValueError("HTTP profiling requires the original captured successful request")
+        self.case = matches[0]
+        py_bytes, go_bytes = python_path.read_bytes(), go_path.read_bytes()
+        self.go_sha256 = hashlib.sha256(go_bytes).hexdigest()
+        self.verify_identity(suite, self.go_sha256)
+        if (hashlib.sha256(py_bytes).hexdigest() != suite.source_sha256
+                or revalidation.get("status") != "passed"
+                or revalidation.get("python_cases") != len(suite.cases)
+                or revalidation.get("go_cases") != len(suite.cases)
+                or revalidation.get("test_sha256") != suite.test_sha256
+                or revalidation.get("go_sha256") != self.go_sha256):
+            raise ValueError("HTTP workload requires full matching original-suite revalidation")
+        py, go = environment.get("python") or {}, environment.get("go") or {}
+        for info, digest in ((py, suite.source_sha256), (go, self.go_sha256)):
+            if info.get("status") != "completed" or info.get("code_sha256") != digest:
+                raise ValueError("HTTP workload environment identity mismatch")
+        if (not py.get("python_image") or not go.get("build_image") or not go.get("go_image")
+                or not py.get("runtime_image_digest") or not go.get("runtime_image_digest")
+                or not go.get("image_digest")):
+            raise ValueError("Missing prepared HTTP environment images/digests")
+        if type(go_gomaxprocs) is not int or not 1 <= go_gomaxprocs <= 256:
+            raise ValueError("Invalid GOMAXPROCS")
+        self.image_digests = {"python": py["runtime_image_digest"], "go": go["runtime_image_digest"],
+                              "build": go["image_digest"]}
+        self.go_runner = DockerGoRunner(enabled=True, docker_executable=self.docker,
+            build_image=go["build_image"], runtime_image=go["go_image"],
+            go_modules_enabled=go.get("go_modules_enabled", False),
+            go_cgo_enabled=go.get("go_cgo_enabled", False), http_fixture=fixture)
+        super().__init__(python_code=py_bytes.decode("utf-8"), go_code=go_bytes.decode("utf-8"),
+            go_harness=Path(__file__).parents[1].joinpath("validation", "GoHarness.go").read_text(),
+            entry=suite.entry_point, python_image=py["python_image"], go_image=go["go_image"],
+            go_gomaxprocs=go_gomaxprocs)
+
+    @property
+    def cases(self):
+        return [list(self.case.args)]
+
+    @property
+    def memory_limit_bytes(self):
+        return 1024**3
+
+    @property
+    def auxiliary_containers(self):
+        return {"http_fixture": self.fixture.container}
+
+    def admit_continuous(self, **configuration):
+        self.check_profile_configuration(self.suite.task_id, **configuration)
+        self.verify_identity(self.suite, self.go_sha256)
+        self.fixture.verify_suite(self.suite)
+        return {"protocol": "http_fixture_continuous_timer_v1", "emergency_fraction": .8,
+                "host_reserve_fraction": .2, "disk_backed_s3": False, "disk_backed_tmp": False,
+                "application_memory_limit_bytes": self.memory_limit_bytes,
+                "max_invocations": configuration["max_invocations"]}
+
+    def stage(self, folders, *, python_harness: Path) -> None:
+        problem = self.go_runner.preflight()
+        if problem:
+            raise RuntimeError(problem)
+        image_identity = self.go_runner.image_identity
+        for key, name in (("python", self.images["python"]), ("go", self.images["go"]),
+                          ("build", self.go_runner.build_image)):
+            if image_identity(name) != self.image_digests[key]:
+                raise RuntimeError("Prepared HTTP image changed: " + key)
+        self.images = {lang: self.image_digests[lang] for lang in ("python", "go")}
+        self.go_runner.build_image = self.image_digests["build"]
+        # Record the actual proxy image and staged server, not a mutable tag.
+        self.proxy_provenance = self.fixture.profile_provenance()
+        super().stage(folders, python_harness=python_harness)
+        if (hashlib.sha256((folders["python"] / "function.py").read_bytes()).hexdigest() != self.suite.source_sha256
+                or hashlib.sha256((folders["go"] / "function.go").read_bytes()).hexdigest() != self.go_sha256):
+            raise RuntimeError("Staged HTTP workload source identity mismatch")
+
+    def compile_go(self, directory: Path) -> None:
+        status, rc, stdout, stderr = self.go_runner.compile_staged(directory, binary="runner")
+        if status != "ok" or rc != 0 or not (directory / "runner").is_file():
+            raise RuntimeError(f"Profiling Go compilation: {status}, {rc}: "
+                               + (stderr or stdout).decode("utf-8", "replace")[-1000:])
+
+    def execution_configuration(self, language: str, directory: Path) -> ExecutionConfiguration:
+        config = super().execution_configuration(language, directory)
+        flags = [flag for flag in config.flags if flag != "--network=none"]
+        flags += self.fixture.workload_docker_args()
+        if language == "go":
+            flags += ["--env", "SPEC2FAAS_PROFILE_STRICT_STREAM=1"]
+        return ExecutionConfiguration(config.image, tuple(flags), config.program)
+
+    def before_measurement(self, language: str) -> None:
+        self.fixture.workload_docker_args()
+
+    def begin_response_audit(self) -> int:
+        return self.fixture.successful_responses()
+
+    def end_response_audit(self, before: int, invocations: int) -> dict:
+        after = self.fixture.successful_responses()
+        if after - before != invocations:
+            raise RuntimeError(f"HTTP profiling: {after-before} successful responses for {invocations} invocations")
+        return {"status": "passed", "before": before, "after": after,
+                "successful_responses": after-before, "expected_invocations": invocations}
+
+    def storage_inventory(self):
+        return {}  # read-only capture, no mutable cloud storage
+
+    def verify_storage_backend(self):
+        return None
+
+    def validate_preflight(self, language: str, output) -> None:
+        from dataclasses import replace
+        from app.validation.ExecutionModels import CaseExecution, ExecutionResult
+        from app.validation.OutputComparator import OutputComparator
+        tested = replace(self.suite, cases=(self.case,))
+        execution = ExecutionResult(candidate_id=tested.candidate_id, test_sha256=tested.test_sha256,
+            language=language, code_sha256=self.suite.source_sha256 if language == "python" else self.go_sha256,
+            status="completed", cases=(CaseExecution(self.case_id, "returned", output),),
+            compile_seconds=0., execution_seconds=0.)
+        checked = OutputComparator().compare(tested, execution, json_transport=True)
+        if not checked.passed:
+            raise RuntimeError(f"HTTP profiling {language}: original oracle failed: " + str(checked.error_message or checked.status))
+
+    def provenance(self):
+        return {"http_fixture": self.fixture.validation_identity(), "source_sha256": self.suite.source_sha256,
+                "go_sha256": self.go_sha256, "test_sha256": self.suite.test_sha256,
+                "case_id": self.case_id, "response_audit": "one_successful_proxy_response_per_invocation",
+                "proxy": self.proxy_provenance,
+                "images": dict(self.images), "build_image": self.go_runner.build_image,
+                "go_gomaxprocs": self.go_gomaxprocs, "auxiliary_containers": self.auxiliary_containers,
+                "profiling_enabled": False}

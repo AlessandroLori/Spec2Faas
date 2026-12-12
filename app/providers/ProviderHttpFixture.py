@@ -3,12 +3,14 @@
 L'URL del benchmark non cambia. Un proxy CONNECT consente ai client Go che
 rispettano HTTPS_PROXY di leggere unicamente i byte originali con checksum
 verificato. Il certificato e' effimero e fidato solo dal container di test.
-Non usare questo percorso per profilazione o deployment.
+La fixture non e' equivalente alla latenza del servizio pubblico.
+Non usare questo percorso per deployment o profilazione senza integrazione esplicita.
 """
 from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -17,7 +19,9 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
+import zipfile
+from datetime import datetime
+from pathlib import Path, PurePosixPath
 
 from app.providers.ProviderEnvironment import ProviderEnvironment, ProviderEnvironmentError
 
@@ -76,35 +80,160 @@ def verified_fixture(url: str, md5: str, *, path: Path | None = None,
     return data
 
 
-class ProviderHttpFixture:
-    """Proxy HTTPS effimero raggiungibile soltanto dalla rete workload Floci."""
+def verified_refaas_capture(path: Path, source, *, max_bytes: int = 2_000_000) -> tuple[dict, bytes]:
+    """Verify a captured HTTPS response against an unchanged original ReFaaS test.
 
-    def __init__(self, *, session: ProviderEnvironment, url: str, data: bytes,
-                 docker: str = "docker") -> None:
-        if not session.host_endpoint:
+    Capture metadata is not an oracle. Bind to the original source's test,
+    verify raw body digest and compare the decoded JSON with the original expected
+    body. No extraction to disk and no external network requests.
+    """
+    from app.validation.ReFaaSCases import ReFaaSCaseExtractor
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    try:
+        suite = ReFaaSCaseExtractor().prepare(source)
+        with zipfile.ZipFile(path) as archive:
+            if sorted(archive.namelist()) != ["metadata.json", "response.bin"]:
+                raise FixtureError("Unexpected capture archive entries")
+            if (archive.getinfo("metadata.json").file_size > 32_768
+                    or archive.getinfo("response.bin").file_size > max_bytes):
+                raise FixtureError("Capture exceeds size limit")
+            meta = json.loads(archive.read("metadata.json"))
+            data = archive.read("response.bin")
+        if not isinstance(meta, dict) or meta.get("task_id") != suite.task_id:
+            raise FixtureError("Capture belongs to another task")
+        relative = PurePosixPath(meta["test_path"])
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise FixtureError("Invalid capture test path")
+        if relative.parts[0] == "ReDataset":
+            relative = PurePosixPath(*relative.parts[1:])
+        matches = [t for t in source.tests if t.path == relative.as_posix()]
+        if len(matches) != 1:
+            raise FixtureError("Original capture test not found")
+        test = matches[0]
+        if hashlib.sha256(test.content.encode("utf-8")).hexdigest() != meta.get("test_sha256"):
+            raise FixtureError("Original test digest mismatch")
+        record = json.loads(test.content)
+        event = json.loads(record["input"])
+        expected = json.loads(record["output"])
+        if (event.get("httpMethod") != "GET" or meta.get("method") != "GET"
+                or event["queryStringParameters"]["url"] != meta.get("url")
+                or type(meta.get("status")) is not int or meta["status"] != 200
+                or expected["statusCode"] != meta["status"]):
+            raise FixtureError("Capture request/status differs from original test")
+        if (not data or type(meta.get("body_size")) is not int
+                or meta["body_size"] != len(data)
+                or hashlib.sha256(data).hexdigest() != meta.get("body_sha256")):
+            raise FixtureError("Captured response digest or size mismatch")
+        content_type = meta.get("content_type")
+        if (not isinstance(content_type, str)
+                or not re.fullmatch(r"application/json(?:; charset=[A-Za-z0-9_-]+)?", content_type, re.I)):
+            raise FixtureError("Capture must be JSON")
+        if canonical(json.loads(data)) != canonical(json.loads(expected["body"])):
+            raise FixtureError("Captured JSON differs from original expected body")
+        if not isinstance(meta.get("captured_at"), str) or datetime.fromisoformat(meta["captured_at"]).tzinfo is None:
+            raise FixtureError("Capture timestamp missing or not timezone-aware")
+        return meta, data
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, zipfile.BadZipFile) as exc:
+        raise FixtureError("Invalid ReFaaS HTTP capture") from exc
+
+
+class ProviderHttpFixture:
+    """Proxy HTTPS effimero: rete workload Floci o rete interna dedicata."""
+
+    def __init__(self, *, session: ProviderEnvironment | None = None, url: str, data: bytes,
+                 docker: str = "docker", content_type: str = "application/octet-stream") -> None:
+        if session is not None and not session.host_endpoint:
             raise ProviderEnvironmentError("Sessione provider non avviata")
         if not isinstance(data, bytes) or not data:
             raise ValueError("Fixture vuota")
         parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.port not in (None, 443):
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.port not in (None, 443)
+                or not re.fullmatch(r"[A-Za-z0-9.-]+", parsed.hostname)
+                or parsed.username is not None or parsed.password is not None or parsed.fragment):
             raise ValueError("Solo URL HTTPS validi sono ammessi")
+        if not isinstance(content_type, str) or not re.fullmatch(r"[A-Za-z0-9.+/-]+(?:; charset=[A-Za-z0-9_-]+)?", content_type, re.I):
+            raise ValueError("Invalid fixture content type")
+        self.content_type = content_type
         self.session = session
         self.url = url
         self.data = data
         self.docker = docker
         self.container = "spec2faas-fixture-" + uuid.uuid4().hex[:16]
         self.alias = self.container
+        self.network_name = session.network_name if session is not None else self.container + "-net"
+        self._network_created = False
         self._temp: tempfile.TemporaryDirectory | None = None
         self.root: Path | None = None
         self._started = False
+        self.capture_metadata: dict | None = None
+        self._capture_suite = None
+        self.profile_audit = False
+
+    @classmethod
+    def from_refaas_capture(cls, path: Path, source, *, docker: str = "docker") -> "ProviderHttpFixture":
+        meta, data = verified_refaas_capture(path, source)
+        fixture = cls(url=meta["url"], data=data, content_type=meta["content_type"], docker=docker)
+        from app.validation.ReFaaSCases import ReFaaSCaseExtractor
+        fixture.capture_metadata = meta
+        fixture._capture_suite = ReFaaSCaseExtractor().prepare(source)
+        return fixture
+
+    def verify_suite(self, suite) -> None:
+        """The standalone runtime is authorized only for the captured original suite."""
+        if self.session is not None or self._capture_suite is None or suite != self._capture_suite:
+            raise FixtureError("HTTP fixture does not match the original validation suite")
+        if hashlib.sha256(self.data).hexdigest() != self.capture_metadata["body_sha256"]:
+            raise FixtureError("HTTP fixture bytes changed after verification")
+
+    def validation_identity(self) -> dict:
+        if self._capture_suite is None or self.capture_metadata is None:
+            raise FixtureError("HTTP capture not verified")
+        self.verify_suite(self._capture_suite)
+        return {
+            "type": "refaas_original_https_capture",
+            "task_id": self._capture_suite.task_id,
+            "candidate_id": self._capture_suite.candidate_id,
+            "source_sha256": self._capture_suite.source_sha256,
+            "suite_sha256": self._capture_suite.test_sha256,
+            # HTTP response status is not the orchestration lifecycle status.
+            "http_status": self.capture_metadata["status"],
+            **{key: self.capture_metadata[key] for key in (
+                "test_path", "test_sha256", "url", "method", "content_type",
+                "captured_at", "body_sha256", "body_size")},
+            "network_scope": "isolated_non_forwarding_proxy",
+        }
 
     def start(self) -> "ProviderHttpFixture":
+        if self._temp is not None or self._started or self._network_created:
+            raise FixtureError("Fixture already active")
+        if self.profile_audit and (self.session is not None or self._capture_suite is None):
+            raise FixtureError("HTTP profiling audit requires a verified standalone capture")
+        try:
+            if self.session is None:
+                self._network_created = True  # UUID-owned, also clean up a partial start
+                result = subprocess.run([self.docker, "network", "create", "--internal",
+                                         self.network_name], capture_output=True, text=True, timeout=30)
+                if result.returncode:
+                    raise FixtureError("Cannot create isolated fixture network: " + result.stderr[-500:])
+            return self._start_proxy()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                exc.add_note(str(cleanup_error))
+            raise
+
+    def _start_proxy(self) -> "ProviderHttpFixture":
         self._temp = tempfile.TemporaryDirectory(prefix="spec2faas_http_fixture_")
         self.root = Path(self._temp.name)
         self.root.chmod(0o755)  # montaggio leggibile dal processo container UID 65534
         server_script = Path(__file__).with_name("ProviderHttpFixtureServer.py")
         for filename, content in (("proxy.py", server_script.read_bytes()),
-                                  ("fixture.bin", self.data), ("url.txt", self.url.encode())):
+                                  ("fixture.bin", self.data), ("url.txt", self.url.encode()),
+                                  ("content_type.txt", self.content_type.encode("ascii"))):
             target = self.root / filename
             target.write_bytes(content)
             target.chmod(0o644)
@@ -121,10 +250,11 @@ class ProviderHttpFixture:
             (self.root / name).chmod(0o644)  # UID 65534, solo per la durata del test
         cmd = [
             self.docker, "run", "-d", "--rm", "--pull=never", "--name", self.container,
-            "--network", self.session.network_name, "--network-alias", self.alias,
+            "--network", self.network_name, "--network-alias", self.alias,
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user=65534:65534", "--pids-limit=32", "--memory=128m", "--cpus=0.5",
             "--mount", f"type=bind,src={self.root},dst=/opt/fixture,readonly",
+            *(["--env", "SPEC2FAAS_HTTP_PROFILE_AUDIT=1"] if self.profile_audit else []),
             "python:3.11-alpine", "python", "-I", "/opt/fixture/proxy.py",
         ]
         try:
@@ -140,6 +270,8 @@ class ProviderHttpFixture:
                     "import socket;s=socket.create_connection(('127.0.0.1',8181),1);s.close()"
                 ], capture_output=True, timeout=5)
                 if ready.returncode == 0:
+                    if self.profile_audit:
+                        self.successful_responses()
                     return self
                 time.sleep(.1)
             raise FixtureError("Proxy HTTPS non in ascolto nel container")
@@ -150,10 +282,43 @@ class ProviderHttpFixture:
                 exc.add_note(str(error))
             raise
 
+    def profile_provenance(self) -> dict:
+        if not self.profile_audit or not self._started or self.root is None:
+            raise FixtureError("HTTP profiling audit not active")
+        result = subprocess.run([self.docker, "inspect", "--format", "{{.Image}}", self.container],
+                                capture_output=True, text=True, timeout=15, check=False)
+        image = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            raise FixtureError("HTTP proxy image identity unavailable")
+        return {"image_id": image,
+                "server_sha256": hashlib.sha256((self.root / "proxy.py").read_bytes()).hexdigest(),
+                "audit": "in_memory_successful_response_counter", "network": self.network_name,
+                "control_interface": "proxy_loopback_only"}
+
+    def successful_responses(self) -> int:
+        """Read an in-memory counter on proxy loopback, outside measured windows."""
+        if not self.profile_audit or not self._started:
+            raise FixtureError("HTTP profiling counter not active")
+        result = subprocess.run([self.docker, "exec", self.container, "python", "-I", "-c",
+            "import socket; s=socket.create_connection(('127.0.0.1',8182),3); "
+            "s.settimeout(3); print(s.makefile('rb').readline(64).decode('ascii').strip()); s.close()"],
+            capture_output=True, text=True, timeout=10, check=False)
+        value = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r"[0-9]{1,20}", value):
+            raise FixtureError("HTTP profiling counter unavailable or invalid")
+        return int(value)
+
     def workload_docker_args(self) -> list[str]:
         if not self._started or self.root is None:
             raise FixtureError("Proxy HTTP non avviato")
-        return [
+        standalone = (["--network", self.network_name,
+                       "--env", f"HTTP_PROXY=http://{self.alias}:8181",
+                       "--env", f"http_proxy=http://{self.alias}:8181",
+                       "--env", "NO_PROXY=", "--env", "no_proxy=",
+                       "--env", "ALL_PROXY=", "--env", "all_proxy=",
+                       "--env", "REQUESTS_CA_BUNDLE=/opt/spec2faas-fixture-cert.pem"]
+                      if self.session is None else [])
+        return standalone + [
             "--env", f"HTTPS_PROXY=http://{self.alias}:8181",
             "--env", f"https_proxy=http://{self.alias}:8181",
             "--env", "SSL_CERT_FILE=/opt/spec2faas-fixture-cert.pem",
@@ -168,6 +333,12 @@ class ProviderHttpFixture:
             if result.returncode and "no such container" not in (result.stderr or "").lower():
                 raise FixtureError("Proxy cleanup failed: " + self.container + ": " + (result.stderr or "")[-500:])
             self._started = False
+        if self._network_created:
+            result = subprocess.run([self.docker, "network", "rm", self.network_name],
+                                    capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode and "not found" not in (result.stderr or "").lower():
+                raise FixtureError("Fixture network cleanup failed: " + self.network_name)
+            self._network_created = False
         if self._temp is not None:
             self._temp.cleanup()
             self._temp = None

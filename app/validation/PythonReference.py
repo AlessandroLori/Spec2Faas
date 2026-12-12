@@ -4,6 +4,7 @@ import math
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -41,13 +42,15 @@ class PythonReferenceRunner:
     SOURCE_ID = "spec2faas-humanevalplus-164"
     COMPARATOR = "humaneval_plus_assertion"
 
-    def __init__(self, *, timeout_seconds: float = 60.0, docker: str = "docker") -> None:
+    def __init__(self, *, timeout_seconds: float = 60.0, docker: str = "docker",
+                 http_fixture=None) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("Il timeout deve essere positivo e finito")
         if not docker:
             raise ValueError("Eseguibile Docker non valido")
         self.timeout_seconds = timeout_seconds
         self.docker = docker
+        self.http_fixture = http_fixture
         self._worker_path = Path(__file__).with_name("PythonReferenceWorker.py")
 
     def verify(self, source: FunctionSource, suite: PreparedSuite,
@@ -57,6 +60,10 @@ class PythonReferenceRunner:
         Il Docker usa la stessa immagine risolta per la profilazione. L'immagine
         e' scelta dal manifest del preparatore, mai dal sorgente della funzione.
         """
+        if self.http_fixture is not None:
+            if python_environment is None:
+                raise ValueError("HTTP fixture requires a prepared Python Docker image")
+            self.http_fixture.verify_suite(suite)
         candidate = source.candidate
         is_refaas = (suite.comparator == ReFaaSCaseExtractor.COMPARATOR
                      and candidate.source_id == ReFaaSCaseExtractor.SOURCE_ID)
@@ -114,7 +121,8 @@ class PythonReferenceRunner:
         }
         # Codice e test arrivano via stdin. Una copia temporanea della sorgente
         # e dei soli piccoli asset locali fornisce il percorso __file__; ReDataset
-        # non viene modificato. Docker resta senza rete e senza privilegi.
+        # non viene modificato. Docker resta senza privilegi, con rete disattivata
+        # salvo la fixture HTTP esplicita nella propria rete interna.
         with tempfile.TemporaryDirectory(prefix="redataset_reference_") as workdir:
             # Isoliamo una copia esatta della sorgente e degli asset affiancati.
             # L'originale ReDataset non viene modificato.
@@ -133,6 +141,7 @@ class PythonReferenceRunner:
                 target.write_bytes(asset.content)
                 target.chmod(0o644)
             command = [sys.executable, "-I", str(self._worker_path)]
+            container_name = None
             if python_environment is not None:
                 if (not isinstance(python_environment, dict)
                         or python_environment.get("status") != "completed"
@@ -141,8 +150,12 @@ class PythonReferenceRunner:
                         or not isinstance(python_environment.get("python_image"), str)
                         or not python_environment["python_image"]):
                     raise ValueError("Manifest Python non coerente con la reference")
+                network_args = ["--network=none"]
+                if self.http_fixture is not None:
+                    container_name = "redataset-reference-http-" + uuid.uuid4().hex
+                    network_args = ["--name", container_name, *self.http_fixture.workload_docker_args()]
                 command = [
-                    self.docker, "run", "--rm", "--pull=never", "--network=none",
+                    self.docker, "run", "--rm", "--pull=never", *network_args,
                     "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--cpus=1", "--memory=1g", "--pids-limit=64", "--user=65534:65534",
                     "--tmpfs=/tmp:rw,nosuid,noexec,size=64m", "-i",
@@ -159,6 +172,10 @@ class PythonReferenceRunner:
                     timeout=self.timeout_seconds, check=False,
                 )
             except subprocess.TimeoutExpired:
+                if container_name is not None:
+                    # Remove the workload before its isolated network is closed.
+                    subprocess.run([self.docker, "rm", "-f", container_name],
+                                   capture_output=True, timeout=15, check=False)
                 return self._result(suite, "timeout", 0, error_type="TimeoutExpired")
             except OSError as exc:
                 return self._result(suite, "worker_error", 0,

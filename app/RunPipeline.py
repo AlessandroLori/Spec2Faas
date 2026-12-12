@@ -78,6 +78,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                              help="Disattiva thinking per Translator e Debugger (solo translate)")
     parser.add_argument("--provider-fixture", type=Path, default=None,
                         help="Copia locale verificabile di una risorsa HTTPS per test provider rilevato automaticamente (opzionale)")
+    parser.add_argument("--http-fixture", type=Path, default=None,
+                        help="Archivio HTTPS attestato per ReFaaS; validazione Docker isolata, solo --no-profile")
     parser.add_argument("--no-profile", action="store_true",
                         help="Esegue solo traduzione e validazione; utile su server senza RAPL")
     inputs = parser.add_mutually_exclusive_group()
@@ -147,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             ollama_num_ctx=cfg.ollama_num_ctx,
             no_profile=cfg.no_profile,
             provider_fixture=cfg.provider_fixture,
+            **({"http_fixture_path": cfg.http_fixture} if cfg.http_fixture is not None else {}),
             profile_args_json=cfg.profile_args_json, profile_args_file=cfg.profile_args_file,
             profile_case_id=cfg.profile_case_id,
             invocations=cfg.invocations, max_invocations=cfg.max_invocations,

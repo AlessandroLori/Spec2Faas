@@ -185,7 +185,7 @@ async def run_once(
     environment_directory: Path | None = None, environment_model: str | None = None,
     environment_max_repairs: int = 10, debug_strategy: str = "linear",
     prompt_translator: str = "baseline", prompt_debugger: str = "baseline",
-    prompt_feedback: str = "baseline", provider_runtime=None,
+    prompt_feedback: str = "baseline", provider_runtime=None, http_fixture=None,
 ) -> tuple[DebugPipelineEvaluation, Path]:
     """Seleziona task e modelli prima dell'esecuzione, senza routing LLM."""
     if debug_strategy not in ("linear", "checkpoint"):
@@ -230,8 +230,14 @@ async def run_once(
     if output_path == repository.root or output_path.is_relative_to(repository.root):
         raise ValueError("I report devono rimanere fuori da ReDataset")
     task = select_candidate(repository, task_id)
+    if http_fixture is not None:
+        if provider_runtime is not None or environment_directory is None:
+            raise ValueError("Standalone HTTP validation requires ordinary prepared environments")
+        from app.validation.ReFaaSCases import ReFaaSCaseExtractor
+        http_fixture.verify_suite(ReFaaSCaseExtractor().prepare(repository.load_source(task)))
     go_runner = DockerGoRunner(enabled=True, **({"provider_runtime": provider_runtime}
-                                               if provider_runtime is not None else {}))
+                                               if provider_runtime is not None else {}),
+                               **({"http_fixture": http_fixture} if http_fixture is not None else {}))
     problem = go_runner.preflight()
     if problem is not None:
         raise RuntimeError("Docker non pronto: " + problem)
@@ -321,7 +327,12 @@ async def run_once(
             print(_debug_attempt_line(item, budget=debug_attempts, strategy=debug_strategy),
                   flush=True)
 
+        reference_options = {}
+        if http_fixture is not None:
+            from app.validation.PythonReference import PythonReferenceRunner
+            reference_options["reference_runner"] = PythonReferenceRunner(http_fixture=http_fixture)
         pipeline = TranslationPipeline(
+            **reference_options,
             repository=repository, go_runner=go_runner,
             **environment_options, translator=translator_agent,
             translator_retries=translator_retries,
@@ -370,6 +381,8 @@ async def run_once(
     report = json.loads(saved_report.read_text(encoding="utf-8"))
     if provider_runtime is not None:
         report["provider_validation"] = provider_runtime.provenance()
+    if http_fixture is not None:
+        report["http_fixture_validation"] = http_fixture.validation_identity()
     # Conserva i metadati degli ambienti; le versioni di prompt vengono
     # determinate SEPARATAMENTE dalle tre scelte, non dal debug strategy.
     if manager is not None:

@@ -218,7 +218,7 @@ class FunctionEnergyRunner:
                                      **({"storage_backend_proof": proof} if proof is not None else {}),
                                      **({"application_tmp_proof": configuration.scratch_storage}
                                         if configuration.scratch_storage is not None else {})}
-        return {"status": "passed", "method": "original_provider_oracle",
+        return {"status": "passed", "method": getattr(workload, "preflight_method", "original_provider_oracle"),
                 "measurements_performed": False, "llm_calls": 0,
                 "languages": results, "workload": workload.provenance()}
 

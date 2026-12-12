@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from app.profiling.ProfilingWorkload import StandaloneWorkload, ProviderWorkload
+from app.profiling.ProfilingWorkload import StandaloneWorkload, ProviderWorkload, HttpFixtureWorkload
 from app.profiling.EnergyProfiler import RaplMeter, ScaphandreSampler, median_or_none, two_point
 from app.profiling.EnergyVariability import sample_statistics, summarize_energy_variability
 from app.profiling.FunctionUtilizationRunner import FunctionUtilizationRunner
@@ -226,6 +226,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                 if points and initial_storage != points[0]["resource_guard"]["storage_initial"]:
                     raise RuntimeError("Provider initial storage differs between E1 and EN")
                 initial = guard()
+                http_before = workload.begin_response_audit() if isinstance(workload, HttpFixtureWorkload) else None
                 before = self.rapl.idle_power()
                 guard()
                 point = self._measure_combined_long(language, name, directory, workload.cases,
@@ -239,6 +240,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                 point["rapl_package_incremental_estimate_j"] = self._net(
                     point["rapl_package_gross_j"], point["elapsed_seconds"], idle)
                 final = guard()
+                if http_before is not None:
+                    point["http_response_audit"] = workload.end_response_audit(http_before, point["invocations"])
                 final_storage = workload.storage_inventory()
                 point["resource_guard"] = {"initial": initial, "final": final,
                     "storage_initial": initial_storage, "storage_final": final_storage,
@@ -298,7 +301,8 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             calibration_mode: str = "common", timer_seconds: float | None = None,
             min_invocations_warning: int = 30,
             validation_suite=None, validation_case_id: str | None = None,
-            provider_workload: ProviderWorkload | None = None) -> dict:
+            provider_workload: ProviderWorkload | None = None,
+            http_workload: HttpFixtureWorkload | None = None) -> dict:
         """Calibra N una volta, quindi misura entrambi i linguaggi su una finestra comune."""
         if not self._entry.fullmatch(entry) or entry == "main":
             raise ValueError("Entry point invalido")
@@ -323,13 +327,17 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             raise ValueError("Durata Timer non valida")
         if timer_target is not None and self.timeout_seconds is not None and timer_target >= self.timeout_seconds:
             raise ValueError("Timer deve essere inferiore al timeout del processo")
+        if provider_workload is not None and http_workload is not None:
+            raise ValueError("Cloud and HTTP workloads are mutually exclusive")
+        shared_workload = provider_workload or http_workload
+        workload_key = "http_workload" if http_workload is not None else "provider_workload"
         provider_policy = None
-        if provider_workload is not None:
+        if shared_workload is not None:
             if self.timeout_seconds is None:
                 raise ValueError("Provider profiling: timeout Docker finito obbligatorio")
-            if self.docker != provider_workload.docker or entry != provider_workload.entry or cases != provider_workload.cases:
+            if self.docker != shared_workload.docker or entry != shared_workload.entry or cases != shared_workload.cases:
                 raise ValueError("Profiling provider workload mismatch")
-            provider_policy = provider_workload.admit_continuous(calibration_mode=calibration_mode,
+            provider_policy = shared_workload.admit_continuous(calibration_mode=calibration_mode,
                 invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
         py_code = python_source.read_text(encoding="utf-8")
         go_code = go_source.read_text(encoding="utf-8")
@@ -338,11 +346,11 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
         harness = self._validation_harness.read_text(encoding="utf-8")
         if harness.count(self._marker) != 1:
             raise RuntimeError("Marker GoHarness inatteso")
-        if provider_workload is not None:
-            if (hashlib.sha256(py_code.encode()).hexdigest() != provider_workload.suite.source_sha256
-                    or hashlib.sha256(go_code.encode()).hexdigest() != provider_workload.go_sha256):
+        if shared_workload is not None:
+            if (hashlib.sha256(py_code.encode()).hexdigest() != shared_workload.suite.source_sha256
+                    or hashlib.sha256(go_code.encode()).hexdigest() != shared_workload.go_sha256):
                 raise ValueError("Profiling provider source mismatch")
-        environment = self.preflight(images=[]) if provider_workload is not None else self.preflight()
+        environment = self.preflight(images=[]) if shared_workload is not None else self.preflight()
         environment["rapl"] = self.rapl.preflight()
         self._scaphandre_preflight()
         names = {lang: "function-util-" + lang + "-" + uuid.uuid4().hex[:10]
@@ -352,7 +360,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             folders = {lang: root / lang for lang in names}
             for folder in folders.values():
                 folder.mkdir()
-            workload = provider_workload or StandaloneWorkload(python_code=py_code, go_code=go_code, go_harness=harness,
+            workload = shared_workload or StandaloneWorkload(python_code=py_code, go_code=go_code, go_harness=harness,
                 entry=entry, python_image=self.python_image, go_image=self.go_image,
                 go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go)
             workload.stage(folders, python_harness=self._python_harness)
@@ -360,15 +368,20 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             try:
                 self._notify("Preparazione: compilazione Go (fuori dalle misure)")
                 workload.compile_go(folders["go"])
-                if provider_workload is not None:
+                if shared_workload is not None:
                     checked = self._preflight_prepared_workload(workload, folders)
                     preflight_method = checked["method"]
                     auxiliary = self._auxiliary_readers(workload)
-                    environment["provider_workload"] = workload.provenance()
-                    environment["provider_workload"]["profiling_enabled"] = True
+                    environment[workload_key] = workload.provenance()
+                    environment[workload_key]["profiling_enabled"] = True
                     environment["images"] = list(workload.provenance()["images"].values()) + [workload.provenance()["build_image"]]
                     environment["docker_limits"] = {"cpus": 1, "memory_bytes": workload.memory_limit_bytes}
                     environment["auxiliary_limits"] = {role: r.limits for role, (_, _, r) in auxiliary.items()}
+                    if http_workload is not None:
+                        limits = environment["auxiliary_limits"]["http_fixture"]
+                        if (limits.get("cpu_quota_cores") != .5
+                                or limits.get("memory_limit_bytes") != 128 * 1024**2):
+                            raise RuntimeError("HTTP proxy cgroup limits mismatch")
                 else:
                     self._notify("Preparazione: avvio container Python/Go a 1 CPU e 1 GiB")
                     for language, image in (("python", self.python_image), ("go", self.go_image)):
@@ -451,7 +464,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     for language in order:
                         self._notify(f"Ripetizione {rep + 1}/{repetitions}: {language} "
                                      f"(E1 + {'Timer' if calibration_mode == 'timer' else 'N'} con tutti i sensori)")
-                        if provider_workload is not None:
+                        if shared_workload is not None:
                             short, long, idle = self._paired_provider(workload, language, folders[language],
                                 max_invocations, auxiliary, timer_seconds=timer_target, policy=provider_policy)
                         elif calibration_mode == "timer":
@@ -485,7 +498,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                                 attributed / actual_n if attributed is not None else None),
                             "resources": resources,
                         }
-                        if provider_workload is not None:
+                        if shared_workload is not None:
                             record["rapl_gross_amortized_j_per_invocation"] = long["rapl_package_gross_j"]/actual_n
                             record["rapl_incremental_amortized_j_per_invocation"] = long["rapl_package_incremental_estimate_j"]/actual_n
                         records[language].append(record)
@@ -509,7 +522,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                                  "memory_current_peak_sampled_bytes", "memory_anon_peak_sampled_bytes",
                                  "memory_current_peak_above_baseline_bytes", "wall_seconds_per_invocation",
                                  "cpu_throttled_seconds")
-                if provider_workload is not None:
+                if shared_workload is not None:
                     resource_keys += ("memory_current_mean_sampled_bytes",)
                 for language, rows in records.items():
                     stats = {}
@@ -522,19 +535,19 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                         stats[key + "_std"] = std
                         if key in energy_keys:
                             stats[key + "_resolved_repetitions"] = valid
-                    if provider_workload is not None:
+                    if shared_workload is not None:
                         for key in ("rapl_gross_amortized_j_per_invocation", "rapl_incremental_amortized_j_per_invocation"):
                             median, std, valid = self._median_stats([row[key] for row in rows], minimum=majority)
                             stats[key], stats[key+"_std"], stats[key+"_resolved_repetitions"] = median, std, valid
                     stats["rapl_idle_drift_flagged_repetitions"] = sum(
                         row["idle_bracketing"]["stability"] != "nominal" for row in rows)
-                    if provider_workload is not None:
+                    if shared_workload is not None:
                         stats["auxiliary"] = {}
                         for role in auxiliary:
                             details = {}
                             for key in ("cpu_seconds_per_invocation", "cpu_utilization_one_core_percent",
                                         "cpu_utilization_of_quota_percent", "memory_current_mean_sampled_bytes",
-                                        "memory_current_peak_sampled_bytes"):
+                                        "memory_current_peak_sampled_bytes") + (("cpu_throttled_seconds",) if http_workload is not None else ()):
                                 vals = [row["many"]["auxiliary"][role]["utilization"].get(key) for row in rows]
                                 median, std, valid = self._median_stats(vals)
                                 details[key], details[key+"_std"] = median, std
@@ -579,12 +592,20 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                                 quality_warnings.append(
                                     f"{language}: ripetizione {i}, {detail['stop_reason']} "
                                     f"prima di {timer_target:g} s")
-                if provider_workload is not None:
+                if shared_workload is not None:
                     for language, stats in summary.items():
                         for role, detail in stats["auxiliary"].items():
                             valid = detail["scaphandre_attributed_j_per_invocation_resolved_repetitions"]
                             if valid != repetitions:
                                 quality_warnings.append(f"Scaphandre {language}/{role}: {valid}/{repetitions} valid repetitions")
+                if http_workload is not None:
+                    for language, rows in records.items():
+                        for row in rows:
+                            proxy = row["many"]["auxiliary"]["http_fixture"]["utilization"]
+                            quota = proxy.get("cpu_utilization_of_quota_percent")
+                            throttled = proxy.get("cpu_throttled_seconds")
+                            if (quota is not None and quota >= 90) or (throttled is not None and throttled > 0):
+                                quality_warnings.append(f"HTTP proxy {language} replica {row['repetition']}: CPU quota pressure; inspect throttling and throughput")
                 gains = {}
                 for key in energy_keys + resource_keys:
                     if key in ("cpu_utilization_of_quota_percent", "cpu_throttled_seconds"):
@@ -593,7 +614,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     gains[key] = 100 * (p - g) / p if p is not None and g is not None and p > 0 else None
                 # Preserve raw data but do not publish energy gains for the short
                 # incomplete or unstable continuous measurements.
-                if provider_workload is not None:
+                if shared_workload is not None:
                     for key in energy_keys:
                         eligible = all(
                             row["many"]["timer"]["workload_seconds"] >= timer_target
@@ -605,19 +626,20 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                             gains[key] = None
                 return {
                     "schema_version": 1,
-                    **({"provider_policy": provider_policy, "provider_preflight": checked,
+                    **({("http_policy" if http_workload is not None else "provider_policy"): provider_policy,
+                        ("http_preflight" if http_workload is not None else "provider_preflight"): checked,
                         "energy_gain_quality": "gains_suppressed_when_insufficient_or_unstable",
-                        "measurement_scope": {"rapl": "host_cpu_package_including_provider_and_proxy",
+                        "measurement_scope": {"rapl": ("host_cpu_package_including_http_proxy" if http_workload is not None else "host_cpu_package_including_provider_and_proxy"),
                             "application": "container_cgroup_including_descendants",
                             "auxiliary": "separate_persistent_container_cgroups_and_scaphandre_estimates",
                             "resets_inside_measured_windows": False,
                             "fresh_application_container_per_point": True,
-                            "service_reset_before_each_point": True,
+                            "service_reset_before_each_point": http_workload is None,
                             "service_process_restarted_between_points": False,
                             "auxiliary_scaphandre_idle_subtracted": False,
                             "scaphandre_complete_scrapes_within_exec_only": True,
                             "scaphandre_shared_http_scrape": True}}
-                        if provider_workload is not None else {}),
+                        if shared_workload is not None else {}),
                     "kind": "local_combined_function_cpu_memory_energy_comparison",
                     "method": (provider_policy["protocol"] if provider_policy is not None else
                                "timer_variable_N_cgroups_v2_RAPL_two_point_scaphandre"
@@ -679,7 +701,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                         "RAPL misura il package CPU e include il costo host dei sampler concorrenti; non e' direttamente confrontabile col RAPL v7 senza polling concorrente.",
                         ("RAPL incrementale usa due riferimenti idle distinti per ciascun punto E1/EN; "
                          "l'idle finale include lo stato residuo del servizio; non sottrae precisamente il polling."
-                         if provider_workload is not None else
+                         if shared_workload is not None else
                          "RAPL incrementale usa idle locali prima/tra/dopo E1/EN: l'idle non sottrae precisamente il costo di polling durante EN."),
                         "Scaphandre stima potenza attribuita al processo e la estrapola sui tratti non coperti: non e' energia fisica misurata dal processo.",
                         "CPU/RAM sono contabilizzate nel cgroup Docker; non misurano solo il corpo funzione.",
@@ -700,10 +722,17 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                            "Le stime Scaphandre dei servizi persistenti sono lorde, non depurate dall'idle.",
                            "La rete e lo storage sono emulati localmente; non equivalgono alle latenze AWS reali."]
                           if provider_workload is not None else []),
+                        *(["HTTPS requests are served by a local non-forwarding fixture, not the public API.",
+                           "RAPL includes the proxy and host; Scaphandre estimates for function and proxy are separate and must not be added to RAPL.",
+                           "The proxy stays active across E1/EN, with no mutable storage to reset. Each application point uses a fresh container.",
+                           "Original oracle is checked before measurement; repeated outputs are not individually compared during timing.",
+                           "For this reviewed one-GET workload, each E1/EN must have exactly one successful proxy response per invocation. Counter increments occur in the proxy, reads outside idle and measured windows; this does not verify each returned application value.",
+                           "Inspect proxy CPU quota utilization and throttling before interpreting performance gains."]
+                          if http_workload is not None else []),
                     ],
                 }
             finally:
-                for name in (names.values() if provider_workload is None else ()):
+                for name in (names.values() if shared_workload is None else ()):
                     try:
                         self._execute([self.docker, "rm", "-f", name], timeout=12)
                     except RuntimeError:

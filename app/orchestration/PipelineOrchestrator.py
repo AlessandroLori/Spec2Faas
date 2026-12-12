@@ -20,7 +20,7 @@ from app.agents.translation.PromptProfiles import validate_profiles
 from app.profiling.EnergyProfiler import RaplMeter
 from app.profiling.EnergyVariability import energy_variability_lines
 from app.profiling.FunctionCombinedRunner import FunctionCombinedRunner
-from app.profiling.ProfilingWorkload import ProviderWorkload
+from app.profiling.ProfilingWorkload import ProviderWorkload, HttpFixtureWorkload
 from app.redataset import ReDatasetRepository
 from app.validation.DockerGoRunner import DockerGoRunner
 from app.validation.HumanevalCases import HumanEvalCaseExtractor, original_python_test_source
@@ -204,16 +204,19 @@ def select_profile_inputs(suite, *, args_json: str | None = None,
 
 
 def revalidate_existing(source, suite, go_path: Path, entry: str,
-                        environment: dict | None = None) -> dict:
+                        environment: dict | None = None, *, http_fixture=None) -> dict:
     """Verifica nuovamente tutti i test, senza richiamare alcun agente LLM."""
     python_info = (environment or {}).get("python")
     if environment is not None and python_info is None:
         raise RuntimeError("Ambiente Python assente nella rivalidazione")
+    if http_fixture is not None and python_info is None:
+        raise RuntimeError("HTTP fixture requires prepared Python and Go environments")
+    reference_runner = PythonReferenceRunner(**({"http_fixture": http_fixture} if http_fixture is not None else {}))
     if python_info is not None:
-        baseline = PythonReferenceRunner().verify(
+        baseline = reference_runner.verify(
             source, suite, python_environment=python_info)
     else:
-        baseline = PythonReferenceRunner().verify(source, suite)
+        baseline = reference_runner.verify(source, suite)
     if not baseline.passed:
         raise RuntimeError("La baseline Python non supera piu' la suite di test")
     info = (environment or {}).get("go") or {}
@@ -221,7 +224,8 @@ def revalidate_existing(source, suite, go_path: Path, entry: str,
         build_image=info.get("build_image") or "golang:1.25-alpine",
         runtime_image=info.get("go_image") or "alpine:3.22",
         go_modules_enabled=info.get("go_modules_enabled", False),
-        go_cgo_enabled=info.get("go_cgo_enabled", False))
+        go_cgo_enabled=info.get("go_cgo_enabled", False),
+        **({"http_fixture": http_fixture} if http_fixture is not None else {}))
     problem = runner.preflight()
     if problem:
         raise RuntimeError("Docker per la validazione non disponibile: " + problem)
@@ -259,6 +263,7 @@ class PipelineOrchestrator:
                   model_timeout: float = 300.0, debug_timeout: float = 300.0,
                   no_profile: bool = False,
                   provider_fixture: Path | None = None,
+                  http_fixture_path: Path | None = None,
                   profile_args_json: str | None = None,
                   profile_args_file: Path | None = None,
                   profile_case_id: str | None = None,
@@ -394,6 +399,22 @@ class PipelineOrchestrator:
                 f"ma l'adattatore/test originale non e' ancora supportato: "
                 f"{dependency.detection}. Non viene usato il runner senza provider."
             )
+        http_fixture = None
+        if http_fixture_path is not None:
+            if dependency.status == "supported" or provider_fixture is not None:
+                raise ValueError("Standalone HTTP fixture cannot be combined with a cloud provider")
+            if deploy_language != "none" or (not no_profile and mode != "reuse"):
+                raise ValueError("HTTP fixture profiling and deployment: profiling requires reuse; deployment remains disabled")
+            if not no_profile:
+                HttpFixtureWorkload.check_profile_configuration(task_id, calibration_mode=calibration_mode,
+                    invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
+                if (profile_case_id is None or profile_args_json is not None or profile_args_file is not None
+                        or timeout_docker == -1 or environment_max_repairs != 0):
+                    raise ValueError("HTTP profiling requires an explicit original case, finite timeout and zero environment repairs")
+            if not prepare_environment:
+                raise ValueError("--http-fixture requires --prepare-environment")
+            from app.providers.ProviderHttpFixture import ProviderHttpFixture
+            http_fixture = ProviderHttpFixture.from_refaas_capture(http_fixture_path, selected_source)
         provider_runtime = None
         if dependency.status == "supported":
             if deploy_language != "none" or (not no_profile and mode != "reuse"):
@@ -424,6 +445,10 @@ class PipelineOrchestrator:
             raise ValueError("--environment-model richiede --prepare-environment")
         source, suite, entry, python_path = prepare_suite(
             repository, candidate_id, provider_runtime=provider_runtime)
+        if http_fixture is not None:
+            http_fixture.verify_suite(suite)
+            if not no_profile and profile_case_id != HttpFixtureWorkload.capture_case_id(http_fixture):
+                raise ValueError("HTTP profiling requires the original captured successful request")
         validation_test_source = original_python_test_source(source, suite)
         if not no_profile:
             cases, input_metadata = select_profile_inputs(
@@ -471,10 +496,13 @@ class PipelineOrchestrator:
                          {"status": "disabled"}),
             "created_utc": datetime.now(timezone.utc).isoformat(),
         }
+        if http_fixture is not None:
+            report["http_fixture"] = {"status": "pending", **http_fixture.validation_identity()}
         write_json_atomic(report_path, report)
 
         provider_stack = ExitStack()
         provider_workload = None
+        http_workload = None
         try:
             report["stage"] = "translation" if mode == "translate" else "reuse_verification"
             write_json_atomic(report_path, report)
@@ -483,7 +511,8 @@ class PipelineOrchestrator:
                 from app.RunTranslationDebug import run_once
                 # La stessa sessione e lo stesso bucket coprono reference,
                 # traduzione iniziale e tutti i tentativi del Debugger.
-                with (provider_runtime if provider_runtime is not None else nullcontext()):
+                with (provider_runtime if provider_runtime is not None else nullcontext()), \
+                     (http_fixture if http_fixture is not None else nullcontext()):
                     if provider_runtime is not None:
                         report["provider"] = {"status": "active", **provider_runtime.provenance()}
                         write_json_atomic(report_path, report)
@@ -507,6 +536,7 @@ class PipelineOrchestrator:
                     environment_model=environment_model,
                     environment_max_repairs=environment_max_repairs,
                     provider_runtime=provider_runtime,
+                    **({"http_fixture": http_fixture} if http_fixture is not None else {}),
                     )
                 if prepare_environment:
                     source_env = saved_dir / "report.json"
@@ -543,6 +573,12 @@ class PipelineOrchestrator:
                 source_sha256=suite.source_sha256, test_sha256=suite.test_sha256,
                 total_cases=len(suite.cases),
             )
+            original_http = provenance.get("http_fixture_validation")
+            if (http_fixture is None and original_http is not None
+                    or http_fixture is not None and original_http != http_fixture.validation_identity()):
+                raise RuntimeError("Validated translation requires the same attested HTTP fixture")
+            if http_fixture is not None and not no_profile:
+                HttpFixtureWorkload.verify_identity(suite, sha256_file(go_path))
             report["translation"].update({"go_path": str(go_path),
                                           "go_sha256": sha256_file(go_path),
                                           "validated_status": provenance.get("final_status", provenance.get("status"))})
@@ -623,8 +659,18 @@ class PipelineOrchestrator:
                             "reference_image_id": local_provider["reference_image_id"],
                         }, "model": None, "preparation": "deterministic_provider_reuse"}
                 else:
-                    checked = await asyncio.to_thread(revalidate_existing, source, suite, go_path, entry,
-                                                      report.get("environment"))
+                    if http_fixture is not None and not no_profile:
+                        http_fixture.profile_audit = True
+                        provider_stack.enter_context(http_fixture)
+                    with (http_fixture if http_fixture is not None and no_profile else nullcontext()):
+                        checked = await asyncio.to_thread(revalidate_existing, source, suite, go_path, entry,
+                                                          report.get("environment"),
+                                                          **({"http_fixture": http_fixture} if http_fixture is not None else {}))
+                    if http_fixture is not None and not no_profile:
+                        http_workload = HttpFixtureWorkload(fixture=http_fixture, suite=suite,
+                            python_path=python_path, go_path=go_path, revalidation=checked,
+                            environment=report["environment"], case_id=profile_case_id,
+                            go_gomaxprocs=go_gomaxprocs)
                 report["validation"].update(checked)
             else:
                 report["validation"].update({"status": "passed", "verified_in_translation_pipeline": True,
@@ -668,6 +714,8 @@ class PipelineOrchestrator:
                 env_info["status"] = "completed"
             write_json_atomic(report_path, report)
 
+            if http_fixture is not None:
+                report["http_fixture"]["status"] = "validated"
             if no_profile:
                 report["status"] = "completed_translation_only"
                 report["stage"] = "completed"
@@ -676,7 +724,7 @@ class PipelineOrchestrator:
                 report["stage"] = "profiling"
                 write_json_atomic(report_path, report)
                 self.progress("Profilazione congiunta Python/Go con servizi ausiliari separati"
-                              if provider_workload is not None else
+                              if provider_workload is not None or http_workload is not None else
                               "Profilazione congiunta delle sole funzioni Python/Go")
                 profiler = FunctionCombinedRunner(
                     rapl=RaplMeter(access=rapl_access),
@@ -704,6 +752,7 @@ class PipelineOrchestrator:
                     calibration_mode=calibration_mode, timer_seconds=timer_seconds,
                     min_invocations_warning=min_invocations_warning,
                     **({"provider_workload": provider_workload} if provider_workload is not None else {}),
+                    **({"http_workload": http_workload} if http_workload is not None else {}),
                 )
                 if (measured.get("python_sha256") != suite.source_sha256 or
                         measured.get("go_sha256") != sha256_file(go_path) or
@@ -711,20 +760,21 @@ class PipelineOrchestrator:
                         measured.get("entry_point") != entry):
                     raise RuntimeError("Il report di profilazione non corrisponde ai sorgenti/input validati")
                 measurement_path = directory / "profiling.json"
-                if provider_workload is not None:
-                    # Preserve raw measurements even if removing the private volume fails.
-                    measured["provider_cleanup"] = {"status": "pending"}
+                if provider_workload is not None or http_workload is not None:
+                    # Preserve raw measurements even if removing owned infrastructure fails.
+                    cleanup_key = "http_fixture_cleanup" if http_workload is not None else "provider_cleanup"
+                    measured[cleanup_key] = {"status": "pending"}
                     report["profiling"]["path"] = str(measurement_path)
                     write_json_atomic(measurement_path, measured)
                     try:
                         provider_stack.close()
                     except Exception as cleanup_error:
-                        measured["provider_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                        measured[cleanup_key] = {"status": "failed", "error": str(cleanup_error)}
                         write_json_atomic(measurement_path, measured)
-                        report["provider_cleanup"] = measured["provider_cleanup"]
+                        report[cleanup_key] = measured[cleanup_key]
                         raise
-                    measured["provider_cleanup"] = {"status": "completed", "owned_session_removed": True}
-                    report["provider_cleanup"] = measured["provider_cleanup"]
+                    measured[cleanup_key] = {"status": "completed", "owned_session_removed": True}
+                    report[cleanup_key] = measured[cleanup_key]
                 write_json_atomic(measurement_path, measured)
                 # Stampa le statistiche dopo le finestre di misura: non
                 # introduce I/O nelle acquisizioni RAPL o Scaphandre.
@@ -802,12 +852,14 @@ class PipelineOrchestrator:
             write_json_atomic(report_path, report)
             return report, report_path
         except Exception as exc:
-            if provider_runtime is not None and not no_profile and "provider_cleanup" not in report:
-                try:
-                    provider_stack.close()
-                except Exception as cleanup_error:
-                    report["provider_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
-                    exc.add_note(str(cleanup_error))
+            if not no_profile and (provider_runtime is not None or http_fixture is not None):
+                cleanup_key = "http_fixture_cleanup" if http_fixture is not None else "provider_cleanup"
+                if cleanup_key not in report:
+                    try:
+                        provider_stack.close()
+                    except Exception as cleanup_error:
+                        report[cleanup_key] = {"status": "failed", "error": str(cleanup_error)}
+                        exc.add_note(str(cleanup_error))
             if report.get("stage") == "reuse_validation":
                 report["validation"]["status"] = "failed"
                 report["provider"]["status"] = "failed"
@@ -826,6 +878,8 @@ class PipelineOrchestrator:
                         report["deployment"]["diagnostic"] = trace.get("final_error")
                     except (OSError, ValueError, KeyError):
                         pass
+            if http_fixture is not None:
+                report["http_fixture"]["status"] = "failed"
             report["status"] = "failed"
             report["error"] = {"type": type(exc).__name__, "message": str(exc)}
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()
