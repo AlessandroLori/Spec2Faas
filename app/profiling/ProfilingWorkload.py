@@ -12,6 +12,8 @@ import hashlib
 import os
 from pathlib import Path
 
+from app.providers.ProviderHttpFixture import ProviderHttpFixture
+
 
 @dataclass(frozen=True)
 class ExecutionConfiguration:
@@ -288,13 +290,7 @@ class HttpFixtureWorkload(StandaloneWorkload):
 
     # Same explicit continuous-workload admission policy as ProviderWorkload.
     # The reviewed f09 reference and final LLM revision perform one GET each.
-    PROFILE_IDENTITIES = {
-        "ReFaaS/f09": (
-            "6e8c68409f5e39155b1d6a2e18e423b6f74e60549d1814cf51d7c13d425d9a93",
-            "81da411e4500abe6de8b1da27c32eb3eaaec7cb253ac56c12a182d663fc2b568",
-            "c510a2b836623d519d83f98f8505cfe0f78abea67f1012eb83ece49cd87791a4",
-        ),
-    }
+    PROFILE_IDENTITIES = ProviderHttpFixture.REVIEWED_GET_IDENTITIES
     preflight_method = "original_test_oracle"
 
     @classmethod

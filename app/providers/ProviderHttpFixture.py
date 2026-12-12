@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -143,6 +144,13 @@ def verified_refaas_capture(path: Path, source, *, max_bytes: int = 2_000_000) -
 class ProviderHttpFixture:
     """Proxy HTTPS effimero: rete workload Floci o rete interna dedicata."""
 
+    REVIEWED_GET_IDENTITIES = {
+        "ReFaaS/f09": (
+            "6e8c68409f5e39155b1d6a2e18e423b6f74e60549d1814cf51d7c13d425d9a93",
+            "81da411e4500abe6de8b1da27c32eb3eaaec7cb253ac56c12a182d663fc2b568",
+            "c510a2b836623d519d83f98f8505cfe0f78abea67f1012eb83ece49cd87791a4",
+        ),
+    }
     VALIDATION_CPU_CORES = 0.5
     PROFILING_CPU_CORES = 1.0
     MEMORY_LIMIT_MIB = 128
@@ -151,7 +159,7 @@ class ProviderHttpFixture:
     def resource_limits(self) -> dict:
         """Requested limits shared by Docker launch and cgroup verification.
 
-        Only the audited HTTP profiling session receives the larger quota.
+        Only audited HTTP profiling/smoke sessions receive the larger quota.
         Ordinary HTTP validation and the existing Floci path are unchanged.
         """
         return {
@@ -187,6 +195,7 @@ class ProviderHttpFixture:
         self.capture_metadata: dict | None = None
         self._capture_suite = None
         self.profile_audit = False
+        self._deployment_bridge_ip: str | None = None
 
     @classmethod
     def from_refaas_capture(cls, path: Path, source, *, docker: str = "docker") -> "ProviderHttpFixture":
@@ -221,6 +230,75 @@ class ProviderHttpFixture:
                 "captured_at", "body_sha256", "body_size")},
             "network_scope": "isolated_non_forwarding_proxy",
         }
+
+    def deployment_case(self, suite, go_sha256):
+        """Only a reviewed, unchanged original GET workload may leave the test network."""
+        self.verify_suite(suite)
+        if self.REVIEWED_GET_IDENTITIES.get(suite.task_id) != (
+                suite.source_sha256, suite.test_sha256, go_sha256):
+            raise FixtureError("HTTP deployment: reviewed source/test identity required")
+        case_id = Path(self.validation_identity()["test_path"]).name
+        matches = [case for case in suite.cases if case.case_id == case_id]
+        if len(matches) != 1:
+            raise FixtureError("HTTP deployment: original captured case missing")
+        case = matches[0]
+        if (case.args[0].get("httpMethod") != "GET" or
+                case.args[0].get("queryStringParameters", {}).get("url") != self.url or
+                case.expected.get("statusCode") != 200):
+            raise FixtureError("HTTP deployment requires the original successful GET")
+        return case
+
+    def attach_serverledge_bridge(self) -> dict:
+        """Expose only this non-forwarding fixture on the local default bridge.
+
+        ServerlEdge does not accept a Docker network or bind mount in /create.
+        Never attach a validation/profile session to the bridge. The caller
+        owns a separate audited smoke session and removes it after /delete.
+        """
+        if (self.session is not None or not self._started or not self.profile_audit
+                or self._capture_suite is None or self._deployment_bridge_ip is not None):
+            raise FixtureError("HTTP deployment requires a new audited standalone session")
+        self.verify_suite(self._capture_suite)
+        result = subprocess.run([self.docker, "network", "inspect", "--format", "{{.Driver}}", "bridge"],
+                                capture_output=True, text=True, timeout=15, check=False)
+        if result.returncode or result.stdout.strip() != "bridge":
+            raise FixtureError("Local Docker default bridge unavailable")
+        result = subprocess.run([self.docker, "network", "connect", "bridge", self.container],
+                                capture_output=True, text=True, timeout=30, check=False)
+        if result.returncode:
+            raise FixtureError("Cannot attach owned HTTP proxy to default bridge: " + result.stderr[-500:])
+        result = subprocess.run([self.docker, "inspect", "--format",
+                                 "{{json .NetworkSettings.Networks.bridge}}", self.container],
+                                capture_output=True, text=True, timeout=15, check=False)
+        try:
+            if result.returncode:
+                raise ValueError("inspect failed")
+            address = ipaddress.IPv4Address(json.loads(result.stdout)["IPAddress"])
+            if address.is_loopback or address.is_unspecified or address.is_multicast or address.is_link_local:
+                raise ValueError("invalid bridge address")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise FixtureError("HTTP proxy bridge IPv4 unavailable") from exc
+        self._deployment_bridge_ip = str(address)
+        return self.deployment_provenance()
+
+    def deployment_provenance(self) -> dict:
+        if not self._started or self.root is None or not self._deployment_bridge_ip:
+            raise FixtureError("HTTP deployment bridge not active")
+        return {**self.profile_provenance(),
+                "network_scope": "serverledge_default_bridge_non_forwarding_fixture",
+                "container_network_isolated": False,
+                "proxy_endpoint": "http://" + self._deployment_bridge_ip + ":8181",
+                "bridge_network": "bridge", "container_name": self.container,
+                "public_certificate_sha256": hashlib.sha256((self.root / "cert.pem").read_bytes()).hexdigest(),
+                "fixture": self.validation_identity(),
+                "temporary_smoke_only": True}
+
+    def deployment_environment(self) -> dict[str, str]:
+        endpoint = self.deployment_provenance()["proxy_endpoint"]
+        return {"HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint,
+                "http_proxy": endpoint, "https_proxy": endpoint,
+                "NO_PROXY": "", "no_proxy": "", "ALL_PROXY": "", "all_proxy": "",
+                "SSL_CERT_FILE": "/opt/spec2faas-fixture-cert.pem"}
 
     def start(self) -> "ProviderHttpFixture":
         if self._temp is not None or self._started or self._network_created:
@@ -353,6 +431,7 @@ class ProviderHttpFixture:
             if result.returncode and "no such container" not in (result.stderr or "").lower():
                 raise FixtureError("Proxy cleanup failed: " + self.container + ": " + (result.stderr or "")[-500:])
             self._started = False
+            self._deployment_bridge_ip = None
         if self._network_created:
             result = subprocess.run([self.docker, "network", "rm", self.network_name],
                                     capture_output=True, text=True, timeout=15, check=False)

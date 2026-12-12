@@ -797,7 +797,7 @@ class FaasDeployer(Executor):
                                  serverledge_url: str, image: str, name: str,
                                  memory_mb: int, cpu_demand: float,
                                  go_build_environment: dict | None = None,
-                                 deployer_debug_attempts: int = 5) -> dict:
+                                 deployer_debug_attempts: int = 5, http_fixture=None) -> dict:
         """Deployment Go tramite il tool MAF dello stesso agente."""
         self._announce_deployment()
         return await _deployer_verified_go(
@@ -806,7 +806,8 @@ class FaasDeployer(Executor):
             serverledge_url=serverledge_url, image=image, name=name,
             memory_mb=memory_mb, cpu_demand=cpu_demand,
             go_build_environment=go_build_environment,
-            deployer_debug_attempts=deployer_debug_attempts)
+            deployer_debug_attempts=deployer_debug_attempts,
+            **({"http_fixture": http_fixture} if http_fixture is not None else {}))
 
 
 # Il medesimo agente MAF gestisce anche il deployment del Go gia' validato.
@@ -820,7 +821,7 @@ _DEPLOY_NAME = re.compile(r"[a-z][a-z0-9_]{2,62}\Z", re.ASCII)
 def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
                                 entry: str, suite, directory: Path,
                                 base_runtime_image: str,
-                                go_build_environment: dict | None = None) -> dict:
+                                go_build_environment: dict | None = None, http_fixture=None) -> dict:
     """Build the verified Go source into a dedicated ServerlEdge custom image."""
     if not _GO_IDENTIFIER.fullmatch(entry) or entry == "main":
         raise ValueError("Entry point Go non valido")
@@ -829,6 +830,12 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise ValueError("Sorgente Go modificato dopo la validazione")
     if not suite.cases:
         raise ValueError("Mancano test JSON deterministici")
+    case = (http_fixture.deployment_case(suite, source_sha256) if http_fixture is not None
+            else suite.cases[0])
+    fixture_info = http_fixture.deployment_provenance() if http_fixture is not None else None
+    fixture_env = http_fixture.deployment_environment() if http_fixture is not None else {}
+    if fixture_info is not None:
+        fixture_info["case_id"] = case.case_id
     info = go_build_environment or {}
     if go_build_environment is not None and (
             info.get("status") != "completed" or info.get("code_sha256") != source_sha256
@@ -886,18 +893,27 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("Binario ELF Go non generato")
     content = binary.read_bytes()
     binary_sha256 = hashlib.sha256(content).hexdigest()
-    # Only the binary and the generated Dockerfile enter the build context.
+    # Only binary, generated Dockerfile, and (HTTP smoke) public certificate enter the build context.
     # The existing runtime image retains the dependencies validated earlier.
     context = directory / "image"
     context.mkdir()
     packaged_binary = context / "spec2faas-function"
     packaged_binary.write_bytes(content)
     packaged_binary.chmod(0o755)
+    fixture_dockerfile = ""
+    if http_fixture is not None:
+        cert = (http_fixture.root / "cert.pem").read_bytes()
+        if hashlib.sha256(cert).hexdigest() != fixture_info["public_certificate_sha256"]:
+            raise RuntimeError("HTTP fixture certificate changed before packaging")
+        (context / "fixture-ca.pem").write_bytes(cert)
+        fixture_dockerfile = ("COPY fixture-ca.pem /opt/spec2faas-fixture-cert.pem\n" +
+            "".join(f"ENV {key}={json.dumps(value)}\n" for key, value in fixture_env.items()))
     (context / "Dockerfile").write_text(
         f"FROM {base_runtime_image} AS executor_base\n"
         f"FROM {runner.runtime_image}\n"
         "COPY --from=executor_base /executor /executor\n"
         "COPY spec2faas-function /app/spec2faas-function\n"
+        + fixture_dockerfile +
         "WORKDIR /app\n"
         "ENV CUSTOM_CMD=/app/spec2faas-function\n"
         "EXPOSE 8080\n"
@@ -915,6 +931,19 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("Build immagine custom Go: " +
                            (built.stderr or built.stdout).decode("utf-8", "replace")[-2000:])
     custom_id = runner.image_identity(custom_image)
+    if http_fixture is not None:
+        inspected = subprocess.run([runner.docker_executable, "image", "inspect", "--format",
+                                    "{{json .Config.Env}}", custom_id],
+                                   capture_output=True, timeout=20, check=False)
+        try:
+            if inspected.returncode:
+                raise ValueError("image inspect failed")
+            env_entries = json.loads(inspected.stdout)
+            actual_env = dict(item.split("=", 1) for item in env_entries)
+            if any(actual_env.get(key) != value for key, value in fixture_env.items()):
+                raise ValueError("fixture environment mismatch")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError("HTTP smoke image does not contain the required proxy/TLS environment") from exc
     for image_ref, identity in ((base_runtime_image, base_id), (runner.build_image, build_id),
                                 (runner.runtime_image, runtime_id)):
         if runner.image_identity(image_ref) != identity:
@@ -930,8 +959,10 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         "archive_base64_bytes": 0, "adapter_status": "pending",
     }
     image_report = directory / "image.json"
+    if fixture_info is not None:
+        metadata["http_smoke"] = fixture_info
+        metadata["http_image_environment_verified"] = True
     image_report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    case = suite.cases[0]
     check_directory = directory / "check"
     check_directory.mkdir()
     (check_directory / "params.json").write_text(
@@ -943,12 +974,17 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         name=name, directory=check_directory, image=custom_id, writable=False,
         program=["-eu", "-c", "test -x /executor && /app/spec2faas-function && cat /tmp/spec2faas-result.json"],
     )
+    if http_fixture is not None:
+        # Only the adapter's run uses bridge. Compilation and image build remain offline.
+        command[command.index("--network=none")] = "--network=bridge"
     image_index = command.index(custom_id)
     command[image_index:image_index] = [
         "--entrypoint", "/bin/sh", "--workdir=/app",
         "--env", "PARAMS_FILE=/work/params.json",
         "--env", "RESULT_FILE=/tmp/spec2faas-result.json",
+        *(arg for key, value in fixture_env.items() for arg in ("--env", f"{key}={value}")),
     ]
+    before = http_fixture.successful_responses() if http_fixture is not None else None
     status, exit_code, stdout, stderr = runner._call_container(
         command, name=name, timeout=runner.execution_timeout_seconds)
     (directory / "adapter-check.log").write_bytes(stdout + b"\n" + stderr)
@@ -969,6 +1005,12 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("L'adattatore Go non supera il test JSON: " + str(case.case_id))
     if runner.image_identity(custom_image) != custom_id:
         raise RuntimeError("Immagine custom modificata dopo la verifica")
+    if http_fixture is not None:
+        after = http_fixture.successful_responses()
+        if after - before != 1:
+            raise RuntimeError("HTTP adapter: expected exactly one fixture response")
+        metadata["adapter_http_response_audit"] = {"status": "passed", "before": before,
+                                                   "after": after, "successful_responses": 1}
     metadata.update({"adapter_status": "passed", "adapter_test_case": case.case_id})
     image_report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return metadata
@@ -992,7 +1034,8 @@ class GoDeploymentError(RuntimeError):
 async def submit_verified_go_to_serverledge(*, url: str, name: str,
                                            image: str, memory_mb: int,
                                            cpu_demand: float,
-                                           tar_base64: str, suite) -> dict:
+                                           tar_base64: str, suite, http_fixture=None,
+                                           source_sha256: str | None = None) -> dict:
     """Registra e invoca un caso JSON; annulla la registrazione se non funziona."""
     if not url.startswith(("http://", "https://")) or not url.rstrip("/"):
         raise ValueError("SERVERLEDGE URL non valido")
@@ -1004,6 +1047,13 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
         raise ValueError("Memoria ServerlEdge fuori intervallo 64-4096 MB")
     if type(cpu_demand) not in (float, int) or not 0 < cpu_demand <= 1:
         raise ValueError("CPU ServerlEdge fuori intervallo (0,1]")
+    if http_fixture is not None:
+        if url != "http://127.0.0.1:1323":
+            raise ValueError("HTTP smoke requires local ServerlEdge")
+        case = http_fixture.deployment_case(suite, source_sha256)
+        http_fixture.deployment_provenance()
+    else:
+        case = suite.cases[0]
     endpoint = url.rstrip("/")
     created = False
     payload = {"Name": name, "Runtime": "custom", "CustomImage": image,
@@ -1044,7 +1094,7 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                                         rollback="unknown")
             created = True
             try:
-                case = suite.cases[0]
+                before = await asyncio.to_thread(http_fixture.successful_responses) if http_fixture is not None else None
                 invoked = await send("/invoke/" + name, {
                     "Params": {"args": list(case.args)},
                     "Async": False, "CanDoOffloading": False, "ReturnOutput": True,
@@ -1063,12 +1113,19 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                     compile_seconds=0, execution_seconds=0))
                 if not check.passed:
                     raise RuntimeError("ServerlEdge /invoke: output diverso dal test JSON " + case.case_id)
-                return {"status": "deployed_and_invoked", "name": name,
-                        "runtime": "custom", "custom_image": image,
-                        "invocation_test_case": case.case_id,
-                        "invocation_result": value,
-                        "serverledge_response_time": invoked.get("ResponseTime")}
-            except Exception as exc:
+                result = {"status": "deployed_and_invoked", "name": name,
+                          "runtime": "custom", "custom_image": image,
+                          "invocation_test_case": case.case_id,
+                          "invocation_result": value,
+                          "serverledge_response_time": invoked.get("ResponseTime")}
+                if http_fixture is not None:
+                    after = await asyncio.to_thread(http_fixture.successful_responses)
+                    if after - before != 1:
+                        raise RuntimeError("HTTP invocation: expected exactly one fixture response")
+                    result["http_response_audit"] = {"status": "passed", "before": before,
+                                                     "after": after, "successful_responses": 1}
+
+            except (Exception, asyncio.CancelledError) as exc:
                 if created:
                     try:
                         deleted = await send("/delete", {"Name": name})
@@ -1078,11 +1135,29 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                         raise GoDeploymentError(
                             f"{exc}; ATTENZIONE: rollback /delete fallito per {name}: {rollback_error}",
                             stage="/delete", kind="rollback_failed", rollback="failed") from exc
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 if isinstance(exc, GoDeploymentError):
                     exc.rollback = "confirmed"
                     raise
                 raise GoDeploymentError(str(exc), stage="/invoke/" + name,
                                         kind="invocation_failure", rollback="confirmed") from exc
+            # The proxy/certificate are temporary, so a successful smoke must
+            # not leave a registration pointing to a dead service. Do not retry
+            # or claim success if the cleanup response is ambiguous.
+            if http_fixture is not None:
+                try:
+                    deleted = await send("/delete", {"Name": name})
+                    if deleted.get("Deleted") != name:
+                        raise RuntimeError("risposta /delete inattesa")
+                except Exception as cleanup_error:
+                    raise GoDeploymentError(
+                        f"HTTP smoke invocation passed, cleanup not confirmed for {name}: {cleanup_error}",
+                        stage="/delete", kind="smoke_cleanup_failed", rollback="unknown") from cleanup_error
+                result.update(status="deployed_invoked_and_removed", registration_retained=False,
+                              registration_cleanup="confirmed", deployment_kind="http_fixture_smoke",
+                              custom_image_reusable=False)
+            return result
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         raise GoDeploymentError("ServerlEdge non raggiungibile oppure timeout HTTP: " + str(exc),
                                 stage="http", kind="transport_error", rollback="unknown") from exc
@@ -1093,7 +1168,7 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
                                serverledge_url: str, image: str, name: str,
                                memory_mb: int, cpu_demand: float,
                                go_build_environment: dict | None = None,
-                               deployer_debug_attempts: int = 5) -> dict:
+                               deployer_debug_attempts: int = 5, http_fixture=None) -> dict:
     """Bounded LLM configuration recovery; one immutable image, no source changes."""
     if type(deployer_debug_attempts) is not int or not 0 <= deployer_debug_attempts <= 30:
         raise ValueError("--deployer-debug-attempts: valore atteso 0-30")
@@ -1101,6 +1176,13 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
             or type(memory_mb) is not int or not 64 <= memory_mb <= 4096
             or type(cpu_demand) not in (int, float) or not 0 < cpu_demand <= 1):
         raise ValueError("Configurazione iniziale deployment non valida")
+    if http_fixture is not None:
+        if serverledge_url != "http://127.0.0.1:1323":
+            raise ValueError("HTTP smoke requires local ServerlEdge")
+        if not go_source.is_file() or hashlib.sha256(go_source.read_bytes()).hexdigest() != source_sha256:
+            raise ValueError("HTTP deployment source hash mismatch")
+        http_fixture.deployment_case(suite, source_sha256)
+        http_fixture.deployment_provenance()
     directory = Path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     # Keep image.json and the original packaging layout unchanged. The trace must
@@ -1119,6 +1201,8 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
              "debug_attempts_used": 0, "initial_configuration": initial,
              "source_sha256": source_sha256, "test_sha256": suite.test_sha256,
              "model": self._llm, "attempts": history}
+    if http_fixture is not None:
+        trace["http_smoke"] = http_fixture.deployment_provenance()
 
     def save():
         temp = trace_path.with_suffix(".json.tmp")
@@ -1217,6 +1301,8 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
                                 "base_runtime_image": image}
                 if go_build_environment is not None:
                     package_args["go_build_environment"] = go_build_environment
+                if http_fixture is not None:
+                    package_args["http_fixture"] = http_fixture
                 package = await asyncio.to_thread(prepare_verified_go_package, **package_args)
             else:
                 if hashlib.sha256(go_source.read_bytes()).hexdigest() != source_sha256:
@@ -1229,7 +1315,8 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
             current = dict(args)
             result = await submit_verified_go_to_serverledge(
                 url=serverledge_url, name=args["name"], image=package["custom_image"],
-                memory_mb=args["memoryMB"], cpu_demand=args["CPUDemand"], tar_base64="", suite=suite)
+                memory_mb=args["memoryMB"], cpu_demand=args["CPUDemand"], tar_base64="", suite=suite,
+                **({"http_fixture": http_fixture, "source_sha256": source_sha256} if http_fixture is not None else {}))
             attempt.update(status="passed", result=result)
             trace.update(status="passed", final_configuration=current)
             save()

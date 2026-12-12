@@ -79,7 +79,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--provider-fixture", type=Path, default=None,
                         help="Copia locale verificabile di una risorsa HTTPS per test provider rilevato automaticamente (opzionale)")
     parser.add_argument("--http-fixture", type=Path, default=None,
-                        help="Archivio HTTPS attestato per ReFaaS; validazione Docker isolata, solo --no-profile")
+                        help="Archivio HTTPS attestato per ReFaaS; validazione e profilazione isolate")
     parser.add_argument("--no-profile", action="store_true",
                         help="Esegue solo traduzione e validazione; utile su server senza RAPL")
     inputs = parser.add_mutually_exclusive_group()
@@ -111,6 +111,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Riparazioni LLM della configurazione Docker: >=0; -1 senza limite (default: 10)")
     parser.add_argument("--deploy-language", choices=("none", "go"), default="none",
                         help="Fase 1: richiede al FaaSDeployer MAF il deployment Go, dopo validazione")
+    parser.add_argument("--deploy-http-smoke", action="store_true",
+                        help="Solo reuse locale con fixture HTTP: registra, invoca il caso GET originale e rimuove la funzione")
     parser.add_argument("--deploy-model", help="Modello Ollama dell'agente FaaSDeployer")
     parser.add_argument("--serverledge-url", help="URL API ServerlEdge (es. http://127.0.0.1:1323)")
     parser.add_argument("--deploy-go-image", help="Immagine locale contenente /executor, usata come base per la nuova immagine custom Go")
@@ -160,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             go_gomaxprocs=cfg.go_gomaxprocs,
             scaphandre_url=cfg.scaphandre_url, rapl_access=cfg.rapl_access,
             deploy_language=cfg.deploy_language, deploy_model=cfg.deploy_model,
+            **({"deploy_http_smoke": True} if cfg.deploy_http_smoke else {}),
             serverledge_url=cfg.serverledge_url, deploy_go_image=cfg.deploy_go_image,
             deploy_function_name=cfg.deploy_function_name,
             deploy_memory_mb=cfg.deploy_memory_mb,
@@ -183,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
             print("Qualita' misure:", "; ".join(report["profiling"]["warnings"]))
     if report.get("deployment", {}).get("status") == "completed":
         print("ServerlEdge:", report["deployment"].get("name"))
+        if cfg.deploy_http_smoke:
+            print("Smoke HTTP verificato; registrazione rimossa.")
     print("Report orchestrazione:", path)
     return 0
 

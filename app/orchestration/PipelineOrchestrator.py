@@ -278,7 +278,7 @@ class PipelineOrchestrator:
                   serverledge_url: str | None = None, deploy_go_image: str | None = None,
                   deploy_function_name: str | None = None, deploy_memory_mb: int = 256,
                   deploy_cpu_demand: float = 1.0,
-                  deployer_debug_attempts: int = 5,
+                  deployer_debug_attempts: int = 5, deploy_http_smoke: bool = False,
                   prepare_environment: bool = False, environment_model: str | None = None,
                   environment_max_repairs: int = 10) -> tuple[dict, Path]:
         if (type(prepare_environment) is not bool or type(environment_max_repairs) is not int
@@ -301,6 +301,10 @@ class PipelineOrchestrator:
                 raise ValueError("--deploy-function-name: nome ServerlEdge non valido")
         elif any(x is not None for x in (deploy_model, serverledge_url, deploy_go_image, deploy_function_name)):
             raise ValueError("Le opzioni di deployment richiedono --deploy-language go")
+        if deploy_http_smoke and (deploy_language != "go" or mode != "reuse"
+                or not no_profile or http_fixture_path is None or not prepare_environment
+                or environment_max_repairs != 0 or serverledge_url != "http://127.0.0.1:1323"):
+            raise ValueError("HTTP deployment smoke requires reuse, --no-profile, fixture, prepared environments, zero repairs and local http://127.0.0.1:1323")
         if mode not in ("translate", "reuse"):
             raise ValueError("Modalita' supportate: translate oppure reuse")
         if (mode == "translate" and (not model or translation_run is not None)) or (mode == "reuse" and (translation_run is None or model is not None)):
@@ -403,8 +407,8 @@ class PipelineOrchestrator:
         if http_fixture_path is not None:
             if dependency.status == "supported" or provider_fixture is not None:
                 raise ValueError("Standalone HTTP fixture cannot be combined with a cloud provider")
-            if deploy_language != "none" or (not no_profile and mode != "reuse"):
-                raise ValueError("HTTP fixture profiling and deployment: profiling requires reuse; deployment remains disabled")
+            if (deploy_language != "none" and not deploy_http_smoke) or (not no_profile and mode != "reuse"):
+                raise ValueError("HTTP fixture profiling and deployment: profiling requires reuse; deployment requires explicit --deploy-http-smoke")
             if not no_profile:
                 HttpFixtureWorkload.check_profile_configuration(task_id, calibration_mode=calibration_mode,
                     invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
@@ -503,6 +507,7 @@ class PipelineOrchestrator:
         provider_stack = ExitStack()
         provider_workload = None
         http_workload = None
+        http_smoke_started = False
         try:
             report["stage"] = "translation" if mode == "translate" else "reuse_verification"
             write_json_atomic(report_path, report)
@@ -579,6 +584,8 @@ class PipelineOrchestrator:
                 raise RuntimeError("Validated translation requires the same attested HTTP fixture")
             if http_fixture is not None and not no_profile:
                 HttpFixtureWorkload.verify_identity(suite, sha256_file(go_path))
+            if deploy_http_smoke:
+                http_fixture.deployment_case(suite, sha256_file(go_path))
             report["translation"].update({"go_path": str(go_path),
                                           "go_sha256": sha256_file(go_path),
                                           "validated_status": provenance.get("final_status", provenance.get("status"))})
@@ -824,6 +831,15 @@ class PipelineOrchestrator:
                     "total_validated_cases": len(suite.cases),
                 }
                 write_json_atomic(report_path, report)
+                if deploy_http_smoke:
+                    # Validation is already complete and its isolated proxy was removed.
+                    # Start a distinct audited session; only this one joins bridge.
+                    http_fixture.profile_audit = True
+                    http_smoke_started = True
+                    provider_stack.enter_context(http_fixture)
+                    report["deployment"]["http_smoke"] = http_fixture.attach_serverledge_bridge()
+                    report["deployment"]["http_smoke"]["case_id"] = http_fixture.deployment_case(suite, sha256_file(go_path)).case_id
+                    write_json_atomic(report_path, report)
                 self.progress("FaaSDeployer MAF: deployment Go su ServerlEdge")
                 from agent_framework.ollama import OllamaChatClient
                 from app.agents.FaaSDeployer import FaasDeployer
@@ -836,7 +852,8 @@ class PipelineOrchestrator:
                         serverledge_url=serverledge_url, image=deploy_go_image,
                         name=name, memory_mb=deploy_memory_mb, cpu_demand=deploy_cpu_demand,
                         go_build_environment=(report.get("environment") or {}).get("go"),
-                        deployer_debug_attempts=deployer_debug_attempts)
+                        deployer_debug_attempts=deployer_debug_attempts,
+                        **({"http_fixture": http_fixture} if deploy_http_smoke else {}))
                 finally:
                     close = getattr(client, "close", None)
                     if callable(close):
@@ -844,14 +861,36 @@ class PipelineOrchestrator:
                         if asyncio.iscoroutine(result_close):
                             await result_close
                 report["deployment"].update(result)
+                if deploy_http_smoke:
+                    if (result.get("registration_retained") is not False
+                            or result.get("registration_cleanup") != "confirmed"
+                            or result.get("http_response_audit", {}).get("status") != "passed"):
+                        raise RuntimeError("HTTP deployment smoke did not confirm invocation and registration cleanup")
+                    # Keep invocation evidence even if removing proxy fails.
+                    write_json_atomic(report_path, report)
+                    try:
+                        provider_stack.close()
+                    except Exception as cleanup_error:
+                        report["http_fixture_deployment_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                        raise
+                    report["http_fixture_deployment_cleanup"] = {"status": "completed", "owned_session_removed": True}
                 report["deployment"]["status"] = "completed"
                 report["status"] = "completed_with_warnings" if report["profiling"].get("warnings") else "completed"
                 report["stage"] = "completed"
-                self.progress("ServerlEdge: funzione Go registrata e invocata correttamente: " + result["name"])
+                self.progress("ServerlEdge: funzione Go registrata e invocata correttamente: " + result["name"]
+                              + (" (smoke: registrazione rimossa)" if deploy_http_smoke else ""))
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()
             write_json_atomic(report_path, report)
             return report, report_path
         except Exception as exc:
+            if http_smoke_started and "http_fixture_deployment_cleanup" not in report:
+                try:
+                    provider_stack.close()
+                    http_fixture.close()  # idempotent; also handles partial start failures
+                    report["http_fixture_deployment_cleanup"] = {"status": "completed", "owned_session_removed": True}
+                except Exception as cleanup_error:
+                    report["http_fixture_deployment_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                    exc.add_note(str(cleanup_error))
             if not no_profile and (provider_runtime is not None or http_fixture is not None):
                 cleanup_key = "http_fixture_cleanup" if http_fixture is not None else "provider_cleanup"
                 if cleanup_key not in report:
@@ -878,7 +917,7 @@ class PipelineOrchestrator:
                         report["deployment"]["diagnostic"] = trace.get("final_error")
                     except (OSError, ValueError, KeyError):
                         pass
-            if http_fixture is not None:
+            if http_fixture is not None and (not deploy_http_smoke or report["http_fixture"]["status"] != "validated"):
                 report["http_fixture"]["status"] = "failed"
             report["status"] = "failed"
             report["error"] = {"type": type(exc).__name__, "message": str(exc)}
