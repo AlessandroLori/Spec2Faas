@@ -379,9 +379,9 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     environment["auxiliary_limits"] = {role: r.limits for role, (_, _, r) in auxiliary.items()}
                     if http_workload is not None:
                         limits = environment["auxiliary_limits"]["http_fixture"]
-                        if (limits.get("cpu_quota_cores") != .5
-                                or limits.get("memory_limit_bytes") != 128 * 1024**2):
-                            raise RuntimeError("HTTP proxy cgroup limits mismatch")
+                        expected = http_workload.fixture.resource_limits
+                        if any(limits.get(key) != value for key, value in expected.items()):
+                            raise RuntimeError(f"HTTP proxy cgroup limits mismatch: expected {expected}, observed {limits}")
                 else:
                     self._notify("Preparazione: avvio container Python/Go a 1 CPU e 1 GiB")
                     for language, image in (("python", self.python_image), ("go", self.go_image)):

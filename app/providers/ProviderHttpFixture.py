@@ -143,6 +143,22 @@ def verified_refaas_capture(path: Path, source, *, max_bytes: int = 2_000_000) -
 class ProviderHttpFixture:
     """Proxy HTTPS effimero: rete workload Floci o rete interna dedicata."""
 
+    VALIDATION_CPU_CORES = 0.5
+    PROFILING_CPU_CORES = 1.0
+    MEMORY_LIMIT_MIB = 128
+
+    @property
+    def resource_limits(self) -> dict:
+        """Requested limits shared by Docker launch and cgroup verification.
+
+        Only the audited HTTP profiling session receives the larger quota.
+        Ordinary HTTP validation and the existing Floci path are unchanged.
+        """
+        return {
+            "cpu_quota_cores": self.PROFILING_CPU_CORES if self.profile_audit else self.VALIDATION_CPU_CORES,
+            "memory_limit_bytes": self.MEMORY_LIMIT_MIB * 1024**2,
+        }
+
     def __init__(self, *, session: ProviderEnvironment | None = None, url: str, data: bytes,
                  docker: str = "docker", content_type: str = "application/octet-stream") -> None:
         if session is not None and not session.host_endpoint:
@@ -248,11 +264,14 @@ class ProviderHttpFixture:
             raise FixtureError("Certificato temporaneo per fixture non generabile")
         for name in ("key.pem", "cert.pem"):
             (self.root / name).chmod(0o644)  # UID 65534, solo per la durata del test
+        limits = self.resource_limits
         cmd = [
             self.docker, "run", "-d", "--rm", "--pull=never", "--name", self.container,
             "--network", self.network_name, "--network-alias", self.alias,
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-            "--user=65534:65534", "--pids-limit=32", "--memory=128m", "--cpus=0.5",
+            "--user=65534:65534", "--pids-limit=32",
+            f"--memory={limits['memory_limit_bytes'] // 1024**2}m",
+            f"--cpus={limits['cpu_quota_cores']:g}",
             "--mount", f"type=bind,src={self.root},dst=/opt/fixture,readonly",
             *(["--env", "SPEC2FAAS_HTTP_PROFILE_AUDIT=1"] if self.profile_audit else []),
             "python:3.11-alpine", "python", "-I", "/opt/fixture/proxy.py",
@@ -293,7 +312,8 @@ class ProviderHttpFixture:
         return {"image_id": image,
                 "server_sha256": hashlib.sha256((self.root / "proxy.py").read_bytes()).hexdigest(),
                 "audit": "in_memory_successful_response_counter", "network": self.network_name,
-                "control_interface": "proxy_loopback_only"}
+                "control_interface": "proxy_loopback_only",
+                "requested_limits": self.resource_limits}
 
     def successful_responses(self) -> int:
         """Read an in-memory counter on proxy loopback, outside measured windows."""
