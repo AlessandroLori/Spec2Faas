@@ -797,7 +797,7 @@ class FaasDeployer(Executor):
                                  serverledge_url: str, image: str, name: str,
                                  memory_mb: int, cpu_demand: float,
                                  go_build_environment: dict | None = None,
-                                 deployer_debug_attempts: int = 5, http_fixture=None) -> dict:
+                                 deployer_debug_attempts: int = 5, http_fixture=None, provider_runtime=None) -> dict:
         """Deployment Go tramite il tool MAF dello stesso agente."""
         self._announce_deployment()
         return await _deployer_verified_go(
@@ -807,7 +807,8 @@ class FaasDeployer(Executor):
             memory_mb=memory_mb, cpu_demand=cpu_demand,
             go_build_environment=go_build_environment,
             deployer_debug_attempts=deployer_debug_attempts,
-            **({"http_fixture": http_fixture} if http_fixture is not None else {}))
+            **({"http_fixture": http_fixture} if http_fixture is not None else {}),
+            **({"provider_runtime": provider_runtime} if provider_runtime is not None else {}))
 
 
 # Il medesimo agente MAF gestisce anche il deployment del Go gia' validato.
@@ -821,7 +822,8 @@ _DEPLOY_NAME = re.compile(r"[a-z][a-z0-9_]{2,62}\Z", re.ASCII)
 def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
                                 entry: str, suite, directory: Path,
                                 base_runtime_image: str,
-                                go_build_environment: dict | None = None, http_fixture=None) -> dict:
+                                go_build_environment: dict | None = None, http_fixture=None,
+                                provider_runtime=None) -> dict:
     """Build the verified Go source into a dedicated ServerlEdge custom image."""
     if not _GO_IDENTIFIER.fullmatch(entry) or entry == "main":
         raise ValueError("Entry point Go non valido")
@@ -841,8 +843,55 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
             info.get("status") != "completed" or info.get("code_sha256") != source_sha256
             or not info.get("build_image") or not info.get("go_image")):
         raise ValueError("Ambiente Go non corrispondente al sorgente validato")
-    if info.get("type") == "provider_go_sdk":
-        raise ValueError("Deployment provider non supportato")
+    provider_proxy = None
+    provider_http_info = None
+    provider_sources = {}
+    provider_env = {}
+    provider_info = None
+    native_contract = None
+    native_env = {}
+    auxiliary = {}
+    provider_suite = suite.comparator == "sebs_provider_original_validate_output"
+    if provider_runtime is None:
+        if info.get("type") == "provider_go_sdk" or provider_suite:
+            raise ValueError("Deployment provider requires a verified live runtime")
+    else:
+        # Runtime and assets must come from the local successful revalidation.
+        # The provider HTTPS fixture is independently attested.
+        if (http_fixture is not None or not provider_suite or suite != provider_runtime.suite
+                or entry != suite.entry_point or len(suite.cases) != 1
+                or provider_runtime.session is None or provider_runtime.provider != "aws"):
+            raise ValueError("Unsupported or inconsistent provider packaging runtime")
+        if provider_runtime.fixture_url is not None:
+            provider_proxy = provider_runtime.verified_deployment_http_proxy()
+        elif provider_runtime.http_proxy is not None:
+            raise ValueError("Unexpected provider HTTPS fixture")
+        if (provider_runtime.native_runtime is not None or provider_runtime.go_auxiliary_files
+                or provider_runtime.profile.native_dependency):
+            if provider_runtime.native_runtime is None:
+                raise ValueError("Missing locally attested native runtime")
+            native_contract = provider_runtime.native_deployment_contract()
+            if info.get("native_deployment") != native_contract:
+                raise ValueError("Native runtime or auxiliary files differ from local validation")
+            native_env = native_contract["environment"]
+            auxiliary = dict(provider_runtime.go_auxiliary_files)
+            if {k: hashlib.sha256(v).hexdigest() for k, v in auxiliary.items()} != native_contract["auxiliary_sha256"]:
+                raise ValueError("Native auxiliary file digest changed")
+        elif info.get("native_deployment") is not None:
+            raise ValueError("Unexpected native deployment attestation")
+        sdk = provider_runtime.go_sdk
+        expected = {"type": "provider_go_sdk", "status": "completed",
+                    "code_sha256": source_sha256, "test_sha256": suite.test_sha256,
+                    "build_image": sdk.image, "build_image_id": sdk.image_id,
+                    "helper_sha256": sdk.helper_sha256, "sdk_module": sdk.sdk_module,
+                    "go_modules_enabled": True, "go_cgo_enabled": False,
+                    "go_image": native_contract["image_id"] if native_contract is not None else "alpine:3.22"}
+        if (not sdk.image_id or sdk.service != provider_runtime.service
+                or any(info.get(k) != v for k, v in expected.items())):
+            raise ValueError("Provider build environment not locally attested")
+        provider_sources = sdk.deployment_sources()
+        if set(provider_sources) != {sdk.helper.name, "ProviderDeploymentEndpoint.go"}:
+            raise ValueError("Unexpected provider deployment helper set")
     runner = DockerGoRunner(
         enabled=True,
         build_image=info.get("build_image", "golang:1.25-alpine"),
@@ -850,8 +899,15 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         go_modules_enabled=info.get("go_modules_enabled", False),
         go_cgo_enabled=info.get("go_cgo_enabled", False),
     )
+    if provider_runtime is not None:
+        # Keep the validated resource profile for the adapter check while the
+        # builder retains the existing offline standard configuration.
+        runner.profile = provider_runtime.profile
+        runner.execution_timeout_seconds = max(runner.execution_timeout_seconds,
+                                               runner.profile.go_timeout_seconds)
     # These strings become Dockerfile FROM operands, not arbitrary instructions.
-    for image_ref in (base_runtime_image, runner.runtime_image):
+    runtime_from = native_contract["image"] if native_contract is not None else runner.runtime_image
+    for image_ref in (base_runtime_image, runner.runtime_image, runtime_from):
         if not isinstance(image_ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]*", image_ref):
             raise ValueError("Riferimento immagine Docker non valido")
     preflight = runner.preflight()
@@ -860,6 +916,11 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
     base_id = runner.image_identity(base_runtime_image)
     build_id = runner.image_identity(runner.build_image)
     runtime_id = runner.image_identity(runner.runtime_image)
+    if native_contract is not None and (runtime_id != native_contract["image_id"]
+            or runner.image_identity(runtime_from) != runtime_id):
+        raise RuntimeError("Native runtime image changed after local validation")
+    if provider_runtime is not None and build_id != info["build_image_id"]:
+        raise RuntimeError("Provider SDK image changed after local validation")
     for key, actual in (("image_digest", build_id), ("runtime_image_digest", runtime_id)):
         if info.get(key) and info[key] != actual:
             raise RuntimeError("Immagine dell'ambiente Go modificata: " + key)
@@ -871,10 +932,13 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("Template ServerlEdge Go non valido")
     (directory / "harness.go").write_text(
         harness.replace("__REDATASET_ENTRY_POINT__", entry), encoding="utf-8")
+    for filename, content in provider_sources.items():
+        (directory / filename).write_bytes(content)
     name = "spec2faas-deploy-build-" + uuid.uuid4().hex
     program = (["go", "-C", "/opt/spec2faas", "build", "-mod=vendor", "-trimpath",
                 "-ldflags=-s -w", "-o", "/work/spec2faas-function",
-                "/work/function.go", "/work/harness.go"]
+                "/work/function.go", "/work/harness.go",
+                *["/work/" + name for name in sorted(provider_sources)]]
                if info.get("go_modules_enabled", False) else
                ["go", "build", "-trimpath", "-ldflags=-s -w",
                 "-o", "/work/spec2faas-function", "function.go", "harness.go"])
@@ -893,7 +957,7 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("Binario ELF Go non generato")
     content = binary.read_bytes()
     binary_sha256 = hashlib.sha256(content).hexdigest()
-    # Only binary, generated Dockerfile, and (HTTP smoke) public certificate enter the build context.
+    # Only binary, generated Dockerfile, attested auxiliary files and public certificate enter the build context.
     # The existing runtime image retains the dependencies validated earlier.
     context = directory / "image"
     context.mkdir()
@@ -901,19 +965,62 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
     packaged_binary.write_bytes(content)
     packaged_binary.chmod(0o755)
     fixture_dockerfile = ""
-    if http_fixture is not None:
-        cert = (http_fixture.root / "cert.pem").read_bytes()
-        if hashlib.sha256(cert).hexdigest() != fixture_info["public_certificate_sha256"]:
+    native_dockerfile = ""
+    if native_contract is not None:
+        # The translated handlers use the exact /work paths from validation.
+        # Restrict names before constructing COPY or the verification command.
+        for name, data in auxiliary.items():
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*", name):
+                raise ValueError("Invalid native auxiliary path")
+            target = context / "work" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            target.chmod(0o644)
+        if auxiliary:
+            native_dockerfile = "COPY work/ /work/\n"
+        native_dockerfile += "".join(f"ENV {key}={json.dumps(value)}\n"
+                                      for key, value in native_env.items())
+    if provider_runtime is not None:
+        session = provider_runtime.session
+        session.attach_serverledge_bridge(service=provider_runtime.service)
+        provider_env = session.deployment_environment()
+        # ENV values are generated by the checked provider session, never LLM
+        # output. Reject anything that could become Dockerfile instructions.
+        if not provider_env or any(not re.fullmatch(r"[A-Z_][A-Za-z0-9_]*", k)
+                                   or not isinstance(v, str)
+                                   or not re.fullmatch(r"[A-Za-z0-9_./:-]+", v)
+                                   for k, v in provider_env.items()):
+            raise ValueError("Invalid provider image environment")
+        provider_info = {"network": dict(session.deployment_network_report),
+                         "original_helper_sha256": sdk.helper_sha256,
+                         "deployment_helper_sha256": {
+                             k: hashlib.sha256(v).hexdigest() for k, v in provider_sources.items()},
+                         "sdk_module": sdk.sdk_module, "service": sdk.service,
+                         "scope": "temporary_local_session", "case_id": case.case_id,
+                         "environment_sha256": _provider_environment_sha256(provider_env)}
+        fixture_dockerfile = "".join(f"ENV {key}={json.dumps(value)}\n"
+                                    for key, value in provider_env.items())
+    if provider_proxy is not None:
+        provider_http_info = provider_proxy.attach_provider_bridge()
+        fixture_env = provider_proxy.provider_deployment_environment(provider_http_info)
+        if set(provider_env) & set(fixture_env):
+            raise ValueError("Conflicting provider and proxy environment")
+    if set(native_env) & (set(provider_env) | set(fixture_env)):
+        raise ValueError("Conflicting native and provider image environment")
+    audit_proxy = provider_proxy if provider_proxy is not None else http_fixture
+    if audit_proxy is not None:
+        cert = (audit_proxy.root / "cert.pem").read_bytes()
+        if hashlib.sha256(cert).hexdigest() != (provider_http_info or fixture_info)["public_certificate_sha256"]:
             raise RuntimeError("HTTP fixture certificate changed before packaging")
         (context / "fixture-ca.pem").write_bytes(cert)
-        fixture_dockerfile = ("COPY fixture-ca.pem /opt/spec2faas-fixture-cert.pem\n" +
+        fixture_dockerfile += ("COPY fixture-ca.pem /opt/spec2faas-fixture-cert.pem\n" +
             "".join(f"ENV {key}={json.dumps(value)}\n" for key, value in fixture_env.items()))
     (context / "Dockerfile").write_text(
         f"FROM {base_runtime_image} AS executor_base\n"
-        f"FROM {runner.runtime_image}\n"
+        f"FROM {runtime_from}\n"
         "COPY --from=executor_base /executor /executor\n"
         "COPY spec2faas-function /app/spec2faas-function\n"
-        + fixture_dockerfile +
+        + native_dockerfile + fixture_dockerfile +
         "WORKDIR /app\n"
         "ENV CUSTOM_CMD=/app/spec2faas-function\n"
         "EXPOSE 8080\n"
@@ -931,7 +1038,7 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         raise RuntimeError("Build immagine custom Go: " +
                            (built.stderr or built.stdout).decode("utf-8", "replace")[-2000:])
     custom_id = runner.image_identity(custom_image)
-    if http_fixture is not None:
+    if http_fixture is not None or provider_runtime is not None:
         inspected = subprocess.run([runner.docker_executable, "image", "inspect", "--format",
                                     "{{json .Config.Env}}", custom_id],
                                    capture_output=True, timeout=20, check=False)
@@ -940,14 +1047,17 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
                 raise ValueError("image inspect failed")
             env_entries = json.loads(inspected.stdout)
             actual_env = dict(item.split("=", 1) for item in env_entries)
-            if any(actual_env.get(key) != value for key, value in fixture_env.items()):
+            if any(actual_env.get(key) != value for key, value in {**fixture_env, **provider_env, **native_env}.items()):
                 raise ValueError("fixture environment mismatch")
         except (ValueError, TypeError, AttributeError) as exc:
-            raise RuntimeError("HTTP smoke image does not contain the required proxy/TLS environment") from exc
+            raise RuntimeError("Provider image environment mismatch" if provider_runtime is not None
+                               else "HTTP smoke image does not contain the required proxy/TLS environment") from exc
     for image_ref, identity in ((base_runtime_image, base_id), (runner.build_image, build_id),
                                 (runner.runtime_image, runtime_id)):
         if runner.image_identity(image_ref) != identity:
             raise RuntimeError("Immagine Docker modificata durante il deployment: " + image_ref)
+    if native_contract is not None and runner.image_identity(runtime_from) != runtime_id:
+        raise RuntimeError("Native runtime tag changed during deployment")
     metadata = {
         "distribution": "custom_image", "custom_image": custom_image,
         "custom_image_id": custom_id, "base_runtime_image": base_runtime_image,
@@ -958,10 +1068,21 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         "source_sha256": source_sha256, "test_sha256": suite.test_sha256,
         "archive_base64_bytes": 0, "adapter_status": "pending",
     }
+    if native_contract is not None:
+        metadata["native_deployment"] = native_contract
+        metadata["native_image_environment_verified"] = True
     image_report = directory / "image.json"
     if fixture_info is not None:
         metadata["http_smoke"] = fixture_info
         metadata["http_image_environment_verified"] = True
+    if provider_http_info is not None:
+        metadata["provider_http_fixture"] = provider_http_info
+        metadata["provider_http_environment_sha256"] = _provider_environment_sha256(fixture_env)
+        metadata["http_image_environment_verified"] = True
+    if provider_info is not None:
+        metadata["provider_smoke"] = provider_info
+        metadata["provider_image_environment_verified"] = True
+        metadata["custom_image_reusable"] = False
     image_report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     check_directory = directory / "check"
     check_directory.mkdir()
@@ -970,21 +1091,43 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
     name = "spec2faas-deploy-check-" + uuid.uuid4().hex
     # Verify the actual packaged binary in the final image (not a different
     # Alpine runtime), before sending any registration request to ServerlEdge.
+    check_script = "test -x /executor && /app/spec2faas-function && cat /tmp/spec2faas-result.json"
+    if auxiliary:
+        # Check the bytes inside the actual image; stdout remains only JSON.
+        records = " ".join("'" + digest + "  /work/" + name + "'"
+                           for name, digest in sorted(native_contract["auxiliary_sha256"].items()))
+        check_script = "printf '%s\\n' " + records + " | sha256sum -c - >&2 && " + check_script
     command = runner._container_command(
         name=name, directory=check_directory, image=custom_id, writable=False,
-        program=["-eu", "-c", "test -x /executor && /app/spec2faas-function && cat /tmp/spec2faas-result.json"],
+        program=["-eu", "-c", check_script],
     )
-    if http_fixture is not None:
+    params_file = "/work/params.json"
+    if native_contract is not None:
+        # The standard bind mount would hide the packaged /work assets.
+        mount_index = command.index("--mount") + 1
+        command[mount_index] = command[mount_index].replace(",dst=/work,readonly", ",dst=/spec2faas-check,readonly")
+        if ",dst=/spec2faas-check,readonly" not in command[mount_index]:
+            raise RuntimeError("Unexpected native adapter mount")
+        params_file = "/spec2faas-check/params.json"
+        # Use the actual image environment, not runner-injected thread limits.
+        native_overrides = {f"--env={key}={value}" for key, value in native_env.items()}
+        command = [arg for arg in command if arg not in native_overrides]
+    if http_fixture is not None or provider_runtime is not None:
         # Only the adapter's run uses bridge. Compilation and image build remain offline.
         command[command.index("--network=none")] = "--network=bridge"
     image_index = command.index(custom_id)
     command[image_index:image_index] = [
         "--entrypoint", "/bin/sh", "--workdir=/app",
-        "--env", "PARAMS_FILE=/work/params.json",
+        "--env", "PARAMS_FILE=" + params_file,
         "--env", "RESULT_FILE=/tmp/spec2faas-result.json",
-        *(arg for key, value in fixture_env.items() for arg in ("--env", f"{key}={value}")),
+        *(arg for key, value in (fixture_env if provider_proxy is None else {}).items() for arg in ("--env", f"{key}={value}")),
     ]
-    before = http_fixture.successful_responses() if http_fixture is not None else None
+    if provider_runtime is not None:
+        # Reset after ordinary validation and immediately before the packaged
+        # adapter; the oracle must see only this execution's provider state.
+        # Do not override provider ENV at docker run: verify the actual image.
+        provider_runtime.reset_inputs()
+    before = audit_proxy.successful_responses() if audit_proxy is not None else None
     status, exit_code, stdout, stderr = runner._call_container(
         command, name=name, timeout=runner.execution_timeout_seconds)
     (directory / "adapter-check.log").write_bytes(stdout + b"\n" + stderr)
@@ -996,21 +1139,32 @@ def prepare_verified_go_package(*, go_source: Path, source_sha256: str,
         value = json.loads(stdout)
     except (ValueError, UnicodeError) as exc:
         raise RuntimeError("Adattatore Go: risposta non JSON") from exc
-    check = OutputComparator().compare(replace(suite, cases=(case,)), ExecutionResult(
+    execution = ExecutionResult(
         candidate_id=suite.candidate_id, test_sha256=suite.test_sha256,
         language="go", code_sha256=source_sha256, status="completed",
         cases=(CaseExecution(case_id=case.case_id, status="returned", value=value),),
-        compile_seconds=0, execution_seconds=0))
+        compile_seconds=0, execution_seconds=0)
+    if provider_runtime is not None:
+        check = provider_runtime.validate_go(suite, execution)
+        metadata["provider_adapter_oracle"] = {"status": check.status,
+            "passed_cases": check.passed_cases, "total_cases": check.total_cases,
+            "method": "original_provider_oracle"}
+        image_report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    else:
+        check = OutputComparator().compare(replace(suite, cases=(case,)), execution)
     if not check.passed:
-        raise RuntimeError("L'adattatore Go non supera il test JSON: " + str(case.case_id))
+        raise RuntimeError(("Original SeBS provider oracle failed: " if provider_runtime is not None
+                            else "L'adattatore Go non supera il test JSON: ") + str(case.case_id))
     if runner.image_identity(custom_image) != custom_id:
         raise RuntimeError("Immagine custom modificata dopo la verifica")
-    if http_fixture is not None:
-        after = http_fixture.successful_responses()
+    if audit_proxy is not None:
+        after = audit_proxy.successful_responses()
         if after - before != 1:
             raise RuntimeError("HTTP adapter: expected exactly one fixture response")
         metadata["adapter_http_response_audit"] = {"status": "passed", "before": before,
                                                    "after": after, "successful_responses": 1}
+    if native_contract is not None:
+        metadata["native_auxiliary_verified"] = True
     metadata.update({"adapter_status": "passed", "adapter_test_case": case.case_id})
     image_report.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return metadata
@@ -1028,14 +1182,98 @@ class GoDeploymentError(RuntimeError):
 
     def diagnostic(self):
         return {"stage": self.stage, "kind": self.kind, "http_status": self.http_status,
-                "rollback": self.rollback, "message": str(self)}
+                "rollback": self.rollback, "message": str(self),
+                **({"evidence": self.evidence} if hasattr(self, "evidence") else {})}
+
+
+def _provider_environment_sha256(variables: dict) -> str:
+    return hashlib.sha256(json.dumps(variables, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _verify_provider_submission(*, runtime, package, suite, image, source_sha256):
+    """Reject stale sessions and unverified images before registering/invoking."""
+    if (runtime is None or runtime.session is None or runtime.provider != "aws"
+            or suite != runtime.suite or len(suite.cases) != 1
+            or suite.comparator != "sebs_provider_original_validate_output"
+            or not isinstance(package, dict)):
+        raise ValueError("Provider smoke requires the verified live original suite")
+    info = package.get("provider_smoke", {})
+    oracle = package.get("provider_adapter_oracle", {})
+    if (not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
+            or package.get("source_sha256") != source_sha256
+            or package.get("test_sha256") != suite.test_sha256
+            or package.get("custom_image") != image
+            or package.get("adapter_status") != "passed"
+            or package.get("provider_image_environment_verified") is not True
+            or oracle != {"status": "passed", "passed_cases": 1, "total_cases": 1,
+                          "method": "original_provider_oracle"}
+            or info.get("scope") != "temporary_local_session"
+            or info.get("service") != runtime.service
+            or info.get("case_id") != suite.cases[0].case_id
+            or info.get("network") != runtime.session.deployment_network_report):
+        raise ValueError("Provider smoke package not attested for this session and suite")
+    if getattr(runtime, "native_runtime", None) is not None or package.get("native_deployment") is not None:
+        if (package.get("native_deployment") != runtime.native_deployment_contract()
+                or package.get("native_image_environment_verified") is not True
+                or package.get("native_auxiliary_verified") is not True
+                or package.get("go_runtime_image_id") != package["native_deployment"]["image_id"]):
+            raise ValueError("Native deployment package no longer matches attested runtime")
+    variables = runtime.session.verify_deployment_endpoint()
+    if info.get("environment_sha256") != _provider_environment_sha256(variables):
+        raise ValueError("Provider deployment environment changed after packaging")
+    if getattr(runtime, "fixture_url", None) is not None:
+        proxy = runtime.verified_deployment_http_proxy()
+        live = proxy.provider_deployment_provenance()
+        if (package.get("provider_http_fixture") != live
+                or package.get("http_image_environment_verified") is not True
+                or package.get("provider_http_environment_sha256") != _provider_environment_sha256(
+                    proxy.provider_deployment_environment(live))
+                or package.get("adapter_http_response_audit", {}).get("status") != "passed"
+                or package.get("adapter_http_response_audit", {}).get("successful_responses") != 1):
+            raise ValueError("Provider HTTPS deployment proxy changed or adapter audit missing")
+    elif package.get("provider_http_fixture") is not None:
+        raise ValueError("Unexpected provider HTTPS deployment package")
+    if DockerGoRunner(enabled=True, docker_executable=runtime.docker).image_identity(image) != package.get("custom_image_id"):
+        raise ValueError("Provider deployment image changed after packaging")
+
+
+def _wait_provider_containers(*, docker: str, image_id: str, timeout: float = 30) -> None:
+    """ServerlEdge /delete is asynchronous; never remove platform containers ourselves."""
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("Invalid provider image identity for cleanup")
+    deadline = time.monotonic() + timeout
+    while True:
+        result = subprocess.run([docker, "ps", "-aq", "--filter", "ancestor=" + image_id],
+                                capture_output=True, text=True, timeout=10, check=False)
+        if result.returncode:
+            raise RuntimeError("Cannot verify provider container cleanup: " + result.stderr[:800])
+        if not result.stdout.strip():
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Provider containers still reference the image after /delete: " + result.stdout.strip())
+        time.sleep(0.25)
+
+
+def _remove_provider_image(*, docker: str, image: str, image_id: str) -> dict:
+    """Delete only the exact owned custom image after confirmed registration cleanup."""
+    if not re.fullmatch(r"spec2faas-deploy-go:[0-9a-f]{32}", image):
+        raise ValueError("Refusing cleanup of non-owned provider image")
+    if DockerGoRunner(enabled=True, docker_executable=docker).image_identity(image) != image_id:
+        raise RuntimeError("Provider image changed before cleanup")
+    result = subprocess.run([docker, "image", "rm", image], capture_output=True,
+                            text=True, timeout=30, check=False)
+    if result.returncode:
+        raise RuntimeError("Provider image cleanup failed: " + result.stderr[:800])
+    return {"status": "completed", "image_removed": True, "output": result.stdout}
 
 
 async def submit_verified_go_to_serverledge(*, url: str, name: str,
                                            image: str, memory_mb: int,
                                            cpu_demand: float,
                                            tar_base64: str, suite, http_fixture=None,
-                                           source_sha256: str | None = None) -> dict:
+                                           source_sha256: str | None = None, provider_runtime=None,
+                                           provider_package: dict | None = None) -> dict:
     """Registra e invoca un caso JSON; annulla la registrazione se non funziona."""
     if not url.startswith(("http://", "https://")) or not url.rstrip("/"):
         raise ValueError("SERVERLEDGE URL non valido")
@@ -1047,6 +1285,12 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
         raise ValueError("Memoria ServerlEdge fuori intervallo 64-4096 MB")
     if type(cpu_demand) not in (float, int) or not 0 < cpu_demand <= 1:
         raise ValueError("CPU ServerlEdge fuori intervallo (0,1]")
+    provider = provider_runtime is not None
+    if provider or provider_package is not None or suite.comparator == "sebs_provider_original_validate_output":
+        if url != "http://127.0.0.1:1323" or http_fixture is not None or tar_base64:
+            raise ValueError("Provider smoke requires local custom-image deployment without standalone HTTP fixture")
+        await asyncio.to_thread(_verify_provider_submission, runtime=provider_runtime,
+            package=provider_package, suite=suite, image=image, source_sha256=source_sha256)
     if http_fixture is not None:
         if url != "http://127.0.0.1:1323":
             raise ValueError("HTTP smoke requires local ServerlEdge")
@@ -1054,6 +1298,9 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
         http_fixture.deployment_provenance()
     else:
         case = suite.cases[0]
+    audit_proxy = (provider_runtime.verified_deployment_http_proxy()
+                   if provider and getattr(provider_runtime, "fixture_url", None) is not None
+                   else http_fixture)
     endpoint = url.rstrip("/")
     created = False
     payload = {"Name": name, "Runtime": "custom", "CustomImage": image,
@@ -1094,7 +1341,12 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                                         rollback="unknown")
             created = True
             try:
-                before = await asyncio.to_thread(http_fixture.successful_responses) if http_fixture is not None else None
+                if provider:
+                    await asyncio.to_thread(_verify_provider_submission, runtime=provider_runtime,
+                        package=provider_package, suite=suite, image=image, source_sha256=source_sha256)
+                    # No data from the adapter or an earlier invocation may satisfy this oracle.
+                    await asyncio.to_thread(provider_runtime.reset_inputs)
+                before = await asyncio.to_thread(audit_proxy.successful_responses) if audit_proxy is not None else None
                 invoked = await send("/invoke/" + name, {
                     "Params": {"args": list(case.args)},
                     "Async": False, "CanDoOffloading": False, "ReturnOutput": True,
@@ -1106,20 +1358,32 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                     value = json.loads(invoked["Result"])
                 except (KeyError, TypeError, ValueError) as exc:
                     raise RuntimeError("ServerlEdge /invoke: Result non JSON") from exc
-                check = OutputComparator().compare(replace(suite, cases=(case,)), ExecutionResult(
+                execution = ExecutionResult(
                     candidate_id=suite.candidate_id, test_sha256=suite.test_sha256,
-                    language="go", code_sha256="", status="completed",
+                    language="go", code_sha256=source_sha256 if provider else "", status="completed",
                     cases=(CaseExecution(case_id=case.case_id, status="returned", value=value),),
-                    compile_seconds=0, execution_seconds=0))
-                if not check.passed:
-                    raise RuntimeError("ServerlEdge /invoke: output diverso dal test JSON " + case.case_id)
+                    compile_seconds=0, execution_seconds=0)
+                if provider:
+                    check = await asyncio.to_thread(provider_runtime.validate_go, suite, execution)
+                    if not check.passed or check.passed_cases != len(suite.cases):
+                        raise RuntimeError("ServerlEdge /invoke: original provider oracle failed: " +
+                                           str(check.error_message or check.status))
+                else:
+                    check = OutputComparator().compare(replace(suite, cases=(case,)), execution)
+                    if not check.passed:
+                        raise RuntimeError("ServerlEdge /invoke: output diverso dal test JSON " + case.case_id)
                 result = {"status": "deployed_and_invoked", "name": name,
                           "runtime": "custom", "custom_image": image,
                           "invocation_test_case": case.case_id,
                           "invocation_result": value,
                           "serverledge_response_time": invoked.get("ResponseTime")}
-                if http_fixture is not None:
-                    after = await asyncio.to_thread(http_fixture.successful_responses)
+                if provider:
+                    result["provider_invocation_oracle"] = {"status": check.status,
+                        "passed_cases": check.passed_cases, "total_cases": check.total_cases,
+                        "method": "original_provider_oracle"}
+                    result["serverledge_invocation"] = invoked
+                if audit_proxy is not None:
+                    after = await asyncio.to_thread(audit_proxy.successful_responses)
                     if after - before != 1:
                         raise RuntimeError("HTTP invocation: expected exactly one fixture response")
                     result["http_response_audit"] = {"status": "passed", "before": before,
@@ -1131,6 +1395,9 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                         deleted = await send("/delete", {"Name": name})
                         if deleted.get("Deleted") != name:
                             raise RuntimeError("risposta /delete inattesa")
+                        if provider:
+                            await asyncio.to_thread(_wait_provider_containers, docker=provider_runtime.docker,
+                                                    image_id=provider_package["custom_image_id"])
                     except Exception as rollback_error:
                         raise GoDeploymentError(
                             f"{exc}; ATTENZIONE: rollback /delete fallito per {name}: {rollback_error}",
@@ -1157,6 +1424,27 @@ async def submit_verified_go_to_serverledge(*, url: str, name: str,
                 result.update(status="deployed_invoked_and_removed", registration_retained=False,
                               registration_cleanup="confirmed", deployment_kind="http_fixture_smoke",
                               custom_image_reusable=False)
+            if provider:
+                # Record functional success separately from asynchronous resource cleanup.
+                result.update(deployment_kind="provider_smoke", custom_image_reusable=False,
+                              registration_retained=None, registration_cleanup="unknown")
+                try:
+                    deleted = await send("/delete", {"Name": name})
+                    if deleted.get("Deleted") != name:
+                        raise RuntimeError("risposta /delete inattesa")
+                    result.update(registration_retained=False, registration_cleanup="confirmed",
+                                  container_cleanup="pending")
+                    await asyncio.to_thread(_wait_provider_containers, docker=provider_runtime.docker,
+                                            image_id=provider_package["custom_image_id"])
+                    result["container_cleanup"] = "confirmed"
+                    result["image_cleanup"] = await asyncio.to_thread(_remove_provider_image,
+                        docker=provider_runtime.docker, image=image, image_id=provider_package["custom_image_id"])
+                except Exception as cleanup_error:
+                    error = GoDeploymentError(f"Provider invocation passed, cleanup incomplete for {name}: {cleanup_error}",
+                        stage="/delete", kind="smoke_cleanup_failed", rollback="unknown")
+                    error.evidence = result
+                    raise error from cleanup_error
+                result["status"] = "deployed_invoked_and_removed"
             return result
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         raise GoDeploymentError("ServerlEdge non raggiungibile oppure timeout HTTP: " + str(exc),
@@ -1168,7 +1456,7 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
                                serverledge_url: str, image: str, name: str,
                                memory_mb: int, cpu_demand: float,
                                go_build_environment: dict | None = None,
-                               deployer_debug_attempts: int = 5, http_fixture=None) -> dict:
+                               deployer_debug_attempts: int = 5, http_fixture=None, provider_runtime=None) -> dict:
     """Bounded LLM configuration recovery; one immutable image, no source changes."""
     if type(deployer_debug_attempts) is not int or not 0 <= deployer_debug_attempts <= 30:
         raise ValueError("--deployer-debug-attempts: valore atteso 0-30")
@@ -1183,6 +1471,13 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
             raise ValueError("HTTP deployment source hash mismatch")
         http_fixture.deployment_case(suite, source_sha256)
         http_fixture.deployment_provenance()
+    if provider_runtime is not None:
+        if (serverledge_url != "http://127.0.0.1:1323" or http_fixture is not None
+                or provider_runtime.session is None or suite != provider_runtime.suite
+                or not go_source.is_file() or hashlib.sha256(go_source.read_bytes()).hexdigest() != source_sha256):
+            raise ValueError("Provider smoke requires a verified local session and unchanged source")
+    elif suite.comparator == "sebs_provider_original_validate_output":
+        raise ValueError("Provider deployment requires explicit live runtime")
     directory = Path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     # Keep image.json and the original packaging layout unchanged. The trace must
@@ -1203,6 +1498,8 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
              "model": self._llm, "attempts": history}
     if http_fixture is not None:
         trace["http_smoke"] = http_fixture.deployment_provenance()
+    if provider_runtime is not None:
+        trace["provider_smoke"] = {"service": provider_runtime.service, "scope": "temporary_local_session"}
 
     def save():
         temp = trace_path.with_suffix(".json.tmp")
@@ -1303,7 +1600,12 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
                     package_args["go_build_environment"] = go_build_environment
                 if http_fixture is not None:
                     package_args["http_fixture"] = http_fixture
+                if provider_runtime is not None:
+                    package_args["provider_runtime"] = provider_runtime
                 package = await asyncio.to_thread(prepare_verified_go_package, **package_args)
+                if provider_runtime is not None:
+                    trace["provider_package"] = package
+                    save()
             else:
                 if hashlib.sha256(go_source.read_bytes()).hexdigest() != source_sha256:
                     raise RuntimeError("Sorgente Go modificato dopo la validazione")
@@ -1312,11 +1614,15 @@ async def _deployer_verified_go(self, *, go_source: Path, source_sha256: str,
                 if identity != package["custom_image_id"]:
                     raise RuntimeError("Immagine custom modificata dopo la verifica")
             stage = "submission"
+            if provider_runtime is not None and hashlib.sha256(go_source.read_bytes()).hexdigest() != source_sha256:
+                raise RuntimeError("Sorgente Go modificato dopo la validazione")
             current = dict(args)
             result = await submit_verified_go_to_serverledge(
                 url=serverledge_url, name=args["name"], image=package["custom_image"],
                 memory_mb=args["memoryMB"], cpu_demand=args["CPUDemand"], tar_base64="", suite=suite,
-                **({"http_fixture": http_fixture, "source_sha256": source_sha256} if http_fixture is not None else {}))
+                **({"http_fixture": http_fixture, "source_sha256": source_sha256} if http_fixture is not None else {}),
+                **({"provider_runtime": provider_runtime, "provider_package": package,
+                    "source_sha256": source_sha256} if provider_runtime is not None else {}))
             attempt.update(status="passed", result=result)
             trace.update(status="passed", final_configuration=current)
             save()

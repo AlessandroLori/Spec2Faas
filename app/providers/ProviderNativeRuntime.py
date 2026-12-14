@@ -35,6 +35,7 @@ class ProviderNativeRuntime:
         self.docker = docker
         self.profile = profile
         self.image_id = None
+        self.image_tag = None
         self.library_sha256 = None
         self.binary_sha256 = None
         if profile == "ffmpeg":
@@ -154,7 +155,7 @@ class ProviderNativeRuntime:
             raise RuntimeError('Python and Go LibTorch libraries differ')
         self.library_sha256 = dict(zip(('libtorch_cpu.so','libtorch.so','libc10.so'),digests))
         self.binary_sha256 = self._digest(lines[4])
-        self.image_id = image_id
+        self.image_id, self.image_tag = image_id, tag
         return image_id
 
     def prompt_context(self):
@@ -207,6 +208,7 @@ class ProviderNativeRuntime:
         image_id = self._run(['image', 'inspect', '--format', '{{.Id}}', self.IMAGE])
         binary_sha256 = self.inspect_binary(image_id)
         self.image_id, self.binary_sha256 = image_id, binary_sha256
+        self.image_tag = self.IMAGE
         return self.image_id
 
     def inspect_binary(self, image):

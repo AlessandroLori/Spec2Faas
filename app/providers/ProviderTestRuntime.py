@@ -89,6 +89,7 @@ class ProviderTestRuntime:
         self._library_source: str | None = None
         self.bindings = self.state_setup.bindings
         self.persistent_s3 = False
+        self.deployment_http_audit = False
         self.session: ProviderEnvironment | None = None
         self.http_proxy: ProviderHttpFixture | None = None
         self.reference_runner = ProviderPythonReferenceRunner(docker=docker, profile=self.profile)
@@ -152,6 +153,42 @@ class ProviderTestRuntime:
         assets = self.state_setup.asset_setup
         return assets.go_auxiliary_files if assets is not None else {}
 
+    def native_deployment_contract(self) -> dict:
+        """Snapshot of the locally attested runtime, not an archived Docker ID.
+
+        The profile declares the required files and environment; asset setup
+        has already verified the original catalogue entries. No task-specific
+        branches, new downloads or changes to generated Go are needed here.
+        """
+        native = self.native_runtime
+        profile = self.profile
+        if (native is None or not profile.native_dependency
+                or native.profile != profile.native_dependency
+                or not isinstance(native.image_id, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", native.image_id)
+                or not isinstance(native.binary_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", native.binary_sha256)
+                or not isinstance(native.image_tag, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", native.image_tag)):
+            raise ProviderTestError("Native deployment runtime not locally attested")
+        files = self.go_auxiliary_files
+        expected = {spec.target_path for spec in profile.auxiliary_files}
+        if set(files) != expected or any(type(data) is not bytes or self.files.get("function/" + name) != data
+                                         for name, data in files.items()):
+            raise ProviderTestError("Native deployment auxiliary files do not match profile")
+        variables = {}
+        for item in profile.environment:
+            key, sep, value = item.partition("=")
+            if (not sep or not re.fullmatch(r"[A-Z_][A-Za-z0-9_]*", key)
+                    or not re.fullmatch(r"[A-Za-z0-9_./:-]+", value) or key in variables):
+                raise ProviderTestError("Invalid native deployment environment")
+            variables[key] = value
+        return {"profile": profile.native_dependency, "image": native.image_tag,
+                "image_id": native.image_id, "environment": variables,
+                "auxiliary_sha256": {name: hashlib.sha256(data).hexdigest()
+                                     for name, data in sorted(files.items())},
+                "provenance": json.loads(json.dumps(native.provenance()))}
+
     def prepare(self, source):
         if (source.candidate.candidate_id != self.source.candidate.candidate_id
                 or source.candidate.source_sha256 != self.suite.source_sha256):
@@ -196,6 +233,7 @@ class ProviderTestRuntime:
                 self.http_proxy = ProviderHttpFixture(session=self.session,
                                                        url=self.fixture_url, data=self.fixture,
                                                        docker=self.docker)
+                self.http_proxy.provider_deployment_audit = self.deployment_http_audit
                 self.http_proxy.start()
             return self
         except BaseException as exc:
@@ -321,6 +359,20 @@ class ProviderTestRuntime:
                                         answer.get("error_type") or "Validatore originale SeBS: fallito")
         return ComparisonResult(suite.candidate_id, "passed", len(suite.cases), len(suite.cases))
 
+    def verified_deployment_http_proxy(self):
+        """Only the original, checksum-attested provider fixture may be exposed."""
+        proxy = self.http_proxy
+        if (not self.deployment_http_audit or self.provider != "aws" or self.service != "s3"
+                or self.session is None or proxy is None or proxy.session is not self.session
+                or not proxy.provider_deployment_audit or len(self.suite.cases) != 1
+                or not self.fixture or proxy.data != self.fixture or proxy.url != self.fixture_url
+                or fixture_metadata(self.source.tests[0].content, self.suite.cases[0].args[0])
+                   != (self.fixture_url, self.fixture_md5)
+                or hashlib.md5(self.fixture).hexdigest() != self.fixture_md5
+                or hashlib.sha256(self.fixture).hexdigest() != self.fixture_sha256):
+            raise ProviderTestError("Provider HTTPS deployment fixture not attested by original test")
+        return proxy
+
     def runtime_docker_args(self) -> list[str]:
         if not self.session:
             raise ProviderTestError("Sessione provider non avviata")
@@ -347,6 +399,11 @@ class ProviderTestRuntime:
         if (not self.go_sdk.image_id or runner.provider_runtime is not self
                 or runner.build_image != self.go_sdk.image or not runner.go_modules_enabled):
             raise ProviderTestError("Ambiente SDK Go provider non attestato")
+        native_contract = None
+        if self.native_runtime is not None or self.profile.native_dependency or self.go_auxiliary_files:
+            native_contract = self.native_deployment_contract()
+            if runner.runtime_image != native_contract["image_id"]:
+                raise ProviderTestError("Native Go runtime differs from validated image")
         return {
             "status": "completed", "type": "provider_go_sdk",
             "code_sha256": execution.code_sha256, "test_sha256": suite.test_sha256,
@@ -355,6 +412,7 @@ class ProviderTestRuntime:
             "go_cgo_enabled": runner.go_cgo_enabled,
             "helper_sha256": self.go_sdk.helper_sha256,
             "sdk_module": self.go_sdk.sdk_module,
+            **({"native_deployment": native_contract} if native_contract is not None else {}),
         }
 
     def _verify_reuse_identity(self, previous: dict, local: dict, *, code_sha256: str) -> str:

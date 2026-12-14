@@ -279,6 +279,7 @@ class PipelineOrchestrator:
                   deploy_function_name: str | None = None, deploy_memory_mb: int = 256,
                   deploy_cpu_demand: float = 1.0,
                   deployer_debug_attempts: int = 5, deploy_http_smoke: bool = False,
+                  deploy_provider_smoke: bool = False,
                   prepare_environment: bool = False, environment_model: str | None = None,
                   environment_max_repairs: int = 10) -> tuple[dict, Path]:
         if (type(prepare_environment) is not bool or type(environment_max_repairs) is not int
@@ -305,6 +306,12 @@ class PipelineOrchestrator:
                 or not no_profile or http_fixture_path is None or not prepare_environment
                 or environment_max_repairs != 0 or serverledge_url != "http://127.0.0.1:1323"):
             raise ValueError("HTTP deployment smoke requires reuse, --no-profile, fixture, prepared environments, zero repairs and local http://127.0.0.1:1323")
+        if deploy_provider_smoke and (deploy_language != "go" or mode != "reuse"
+                or not no_profile or deploy_http_smoke or http_fixture_path is not None
+                or environment_model is not None or debug_model is not None
+                or environment_max_repairs != 0 or serverledge_url != "http://127.0.0.1:1323"):
+            raise ValueError("Provider smoke requires reuse, --no-profile, zero environment repairs, "
+                             "no standalone HTTP fixture or environment/debug model and local http://127.0.0.1:1323")
         if mode not in ("translate", "reuse"):
             raise ValueError("Modalita' supportate: translate oppure reuse")
         if (mode == "translate" and (not model or translation_run is not None)) or (mode == "reuse" and (translation_run is None or model is not None)):
@@ -421,9 +428,10 @@ class PipelineOrchestrator:
             http_fixture = ProviderHttpFixture.from_refaas_capture(http_fixture_path, selected_source)
         provider_runtime = None
         if dependency.status == "supported":
-            if deploy_language != "none" or (not no_profile and mode != "reuse"):
-                raise ValueError("La profilazione con Floci in questa fase richiede reuse; "
-                                 "il deployment provider resta disabilitato")
+            if deploy_language != "none" and not deploy_provider_smoke:
+                raise ValueError("Provider deployment requires explicit --deploy-provider-smoke")
+            if not no_profile and mode != "reuse":
+                raise ValueError("La profilazione con Floci in questa fase richiede reuse")
             if not no_profile:
                 ProviderWorkload.check_profile_configuration(task_id, calibration_mode=calibration_mode,
                     invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
@@ -441,6 +449,14 @@ class PipelineOrchestrator:
                 repository=repository, source=selected_source,
                 provider=dependency.provider, fixture_path=provider_fixture,
             )
+            if deploy_provider_smoke and (provider_runtime.provider != "aws"
+                    or provider_runtime.service not in ("s3", "dynamodb")
+                    or (provider_runtime.fixture_url is not None and provider_runtime.service != "s3")):
+                raise ValueError("Provider smoke currently supports AWS S3/DynamoDB")
+            if deploy_provider_smoke and provider_runtime.fixture_url is not None:
+                provider_runtime.deployment_http_audit = True
+        elif deploy_provider_smoke:
+            raise ValueError("--deploy-provider-smoke requires a supported provider function")
         elif provider_fixture is not None:
             raise ValueError("--provider-fixture e' utilizzabile soltanto per una funzione con provider")
         if provider_runtime is None and prepare_environment and mode == "reuse" and not environment_model:
@@ -508,6 +524,8 @@ class PipelineOrchestrator:
         provider_workload = None
         http_workload = None
         http_smoke_started = False
+        provider_smoke_start_attempted = False
+        provider_smoke_started = False
         try:
             report["stage"] = "translation" if mode == "translate" else "reuse_verification"
             write_json_atomic(report_path, report)
@@ -642,12 +660,16 @@ class PipelineOrchestrator:
                     write_json_atomic(report_path, report)
                     # Session ownership stays here; the runtime owns validation,
                     # SDK preparation and service-specific identity checks.
-                    if not no_profile:
-                        provider_runtime.persistent_s3 = provider_runtime.service == "s3"
+                    if not no_profile or deploy_provider_smoke:
+                        provider_runtime.persistent_s3 = not no_profile and provider_runtime.service == "s3"
+                        if deploy_provider_smoke:
+                            provider_smoke_start_attempted = True
                         provider_stack.enter_context(provider_runtime)
+                        if deploy_provider_smoke:
+                            provider_smoke_started = True
                         if provider_runtime.persistent_s3:
                             self.progress("Floci S3 persistente: volume temporaneo " + str(getattr(provider_runtime.session, "volume_name", None)))
-                    with (provider_runtime if no_profile else nullcontext()):
+                    with (provider_runtime if no_profile and not deploy_provider_smoke else nullcontext()):
                         checked, local_provider, local_go = await asyncio.to_thread(
                             provider_runtime.revalidate_reuse, source, suite, go_path, entry, provenance)
                     if not no_profile:
@@ -853,7 +875,8 @@ class PipelineOrchestrator:
                         name=name, memory_mb=deploy_memory_mb, cpu_demand=deploy_cpu_demand,
                         go_build_environment=(report.get("environment") or {}).get("go"),
                         deployer_debug_attempts=deployer_debug_attempts,
-                        **({"http_fixture": http_fixture} if deploy_http_smoke else {}))
+                        **({"http_fixture": http_fixture} if deploy_http_smoke else {}),
+                        **({"provider_runtime": provider_runtime} if deploy_provider_smoke else {}))
                 finally:
                     close = getattr(client, "close", None)
                     if callable(close):
@@ -874,15 +897,41 @@ class PipelineOrchestrator:
                         report["http_fixture_deployment_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
                         raise
                     report["http_fixture_deployment_cleanup"] = {"status": "completed", "owned_session_removed": True}
+                if deploy_provider_smoke:
+                    if (result.get("status") != "deployed_invoked_and_removed"
+                            or result.get("registration_retained") is not False
+                            or result.get("registration_cleanup") != "confirmed"
+                            or result.get("container_cleanup") != "confirmed"
+                            or result.get("image_cleanup", {}).get("image_removed") is not True
+                            or result.get("provider_invocation_oracle", {}).get("status") != "passed"
+                            or (provider_runtime.fixture_url is not None and
+                                result.get("http_response_audit", {}).get("status") != "passed")):
+                        raise RuntimeError("Provider deployment smoke did not confirm invocation and cleanup")
+                    write_json_atomic(report_path, report)
+                    try:
+                        provider_stack.close()
+                    except Exception as cleanup_error:
+                        report["provider_deployment_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                        raise
+                    report["provider_deployment_cleanup"] = {"status": "completed", "owned_session_removed": True}
                 report["deployment"]["status"] = "completed"
                 report["status"] = "completed_with_warnings" if report["profiling"].get("warnings") else "completed"
                 report["stage"] = "completed"
                 self.progress("ServerlEdge: funzione Go registrata e invocata correttamente: " + result["name"]
-                              + (" (smoke: registrazione rimossa)" if deploy_http_smoke else ""))
+                              + (" (smoke: registrazione rimossa)" if deploy_http_smoke or deploy_provider_smoke else ""))
             report["finished_utc"] = datetime.now(timezone.utc).isoformat()
             write_json_atomic(report_path, report)
             return report, report_path
         except Exception as exc:
+            if deploy_provider_smoke and "provider_deployment_cleanup" not in report:
+                try:
+                    provider_stack.close()
+                    report["provider_deployment_cleanup"] = (
+                        {"status": "completed", "owned_session_removed": True} if provider_smoke_started else
+                        {"status": "unconfirmed_after_start_failure" if provider_smoke_start_attempted else "not_started"})
+                except Exception as cleanup_error:
+                    report["provider_deployment_cleanup"] = {"status": "failed", "error": str(cleanup_error)}
+                    exc.add_note(str(cleanup_error))
             if http_smoke_started and "http_fixture_deployment_cleanup" not in report:
                 try:
                     provider_stack.close()

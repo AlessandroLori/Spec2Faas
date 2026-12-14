@@ -7,6 +7,7 @@ provider resta di competenza di un adattatore separato.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -91,6 +92,9 @@ class ProviderEnvironment:
         self.control_network_name = f"spec2faas-provider-control-{suffix}"
         self.container_name = f"spec2faas-provider-{self.spec.provider}-{suffix}"
         self.host_endpoint: str | None = None
+        self._deployment_endpoint: str | None = None
+        self._deployment_service: str | None = None
+        self.deployment_network_report: dict | None = None
         self.image_id: str | None = None
         self._network_created = False
         self._control_network_created = False
@@ -132,6 +136,198 @@ class ProviderEnvironment:
             for name, value in variables.items():
                 args.extend(["--env", f"{name}={value}"])
         return args
+
+    # Explicit opt-in for a local ServerlEdge deployment session. Do not use
+    # this path in validation/profiling: default bridge is not Internet-isolated.
+    _DEPLOYMENT_HEALTH_CODE = """
+import json, sys, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+with opener.open(sys.argv[1], timeout=5) as response:
+    data = json.loads(response.read(16384))
+    if response.status != 200 or data.get('services', {}).get(sys.argv[2]) != 'running':
+        raise RuntimeError('Requested Floci service not ready')
+    print(json.dumps({'status': response.status, 'version': data.get('version')}))
+"""
+
+    @staticmethod
+    def _deployment_bridge_ip(bridge: dict, attachment: dict) -> str:
+        """Accept only the inspected local default bridge and an RFC1918 IPv4."""
+        try:
+            if (bridge['Driver'] != 'bridge' or bridge['Scope'] != 'local'
+                    or bridge['Options']['com.docker.network.bridge.default_bridge'] != 'true'
+                    or attachment['NetworkID'] != bridge['Id']
+                    or attachment['GwPriority'] != -1):
+                raise ValueError('unexpected bridge or gateway priority')
+            address = ipaddress.IPv4Address(attachment['IPAddress'])
+            private = any(address in ipaddress.ip_network(cidr) for cidr in
+                          ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+            subnets = [ipaddress.ip_network(config['Subnet'])
+                       for config in bridge['IPAM']['Config'] if 'Subnet' in config]
+            if (not private or not any(address in subnet for subnet in subnets)
+                    or str(address) == attachment.get('Gateway')):
+                raise ValueError('unexpected bridge IP')
+            return str(address)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProviderEnvironmentError('Invalid local ServerlEdge bridge attachment') from exc
+
+    def _deployment_host_health(self, service: str) -> dict:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        deadline = time.monotonic() + min(self.health_timeout_seconds, 10)
+        last_error = 'no response'
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(self.host_endpoint + self.spec.health_path, timeout=2) as response:
+                    data = json.loads(response.read(16384))
+                    if (response.status == 200 and self._health_payload_ready(data, self.spec.provider)
+                            and data['services'].get(service) == 'running'):
+                        return {'status': 200, 'version': data.get('version')}
+                    last_error = 'requested service not ready'
+            except (OSError, ValueError, TypeError) as exc:
+                last_error = str(exc)
+            time.sleep(.2)
+        raise ProviderEnvironmentError('Deployment host health failed: ' + last_error)
+
+    def _deployment_network_health(self, network: str, endpoint: str, service: str) -> dict:
+        name = self.container_name + '-health-' + uuid.uuid4().hex[:8]
+        failure = None
+        try:
+            result = json.loads(self._docker(
+                'run', '--rm', '--pull=never', '--name', name, '--network', network,
+                '--memory=128m', '--cpus=0.5', '--cap-drop=ALL',
+                '--security-opt=no-new-privileges', '--entrypoint', 'python',
+                self.STORAGE_INSPECTOR_IMAGE, '-I', '-c', self._DEPLOYMENT_HEALTH_CODE,
+                endpoint + self.spec.health_path, service, timeout=30))
+            if not isinstance(result, dict) or result.get('status') != 200:
+                raise ProviderEnvironmentError('Invalid deployment network health response')
+            return result
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            try:
+                self._docker('rm', '-f', name, timeout=15)
+            except ProviderEnvironmentError as exc:
+                if 'no such container' not in str(exc).lower():
+                    if failure is None:
+                        raise
+                    failure.add_note('Deployment health probe cleanup: ' + str(exc))
+
+    def attach_serverledge_bridge(self, *, service: str) -> str:
+        """Expose this owned AWS session to local ServerlEdge, only on request.
+
+        The host endpoint must be refreshed before constructing any host SDK
+        client. Call before seeding state, or fail closed if the mapping changed.
+        An endpoint is returned only after all three health paths pass.
+        """
+        if self.spec.provider != 'aws' or service not in ('s3', 'dynamodb'):
+            raise ProviderEnvironmentError('ServerlEdge deployment supports AWS S3/DynamoDB only')
+        if not (self._network_created and self._control_network_created
+                and self._container_created and self.host_endpoint):
+            raise ProviderEnvironmentError('Provider session not started')
+        if self._deployment_endpoint is not None:
+            raise ProviderEnvironmentError('Provider session already attached for deployment')
+        before_host = self.host_endpoint
+        try:
+            bridge = json.loads(self._docker('network', 'inspect', 'bridge'))[0]
+            if (bridge.get('Driver') != 'bridge' or bridge.get('Scope') != 'local'
+                    or bridge.get('Options', {}).get('com.docker.network.bridge.default_bridge') != 'true'):
+                raise ProviderEnvironmentError('Expected local default Docker bridge')
+            def networks():
+                return json.loads(self._docker('inspect', '--format',
+                    '{{json .NetworkSettings.Networks}}', self.container_name))
+            before = networks()
+            if set(before) != {self.network_name, self.control_network_name}:
+                raise ProviderEnvironmentError('Unexpected provider networks before deployment')
+            health_before = self._deployment_host_health(service)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ProviderEnvironmentError('Invalid provider network inspection') from exc
+        try:
+            self._docker('network', 'connect', '--gw-priority=-1', 'bridge', self.container_name)
+            after = networks()
+            if set(after) != set(before) | {'bridge'}:
+                raise ProviderEnvironmentError('Unexpected provider networks after deployment attach')
+            for network in before:
+                if any(before[network].get(key) != after[network].get(key)
+                       for key in ('NetworkID', 'IPAddress', 'Gateway', 'GwPriority', 'Aliases')):
+                    raise ProviderEnvironmentError('Existing provider network changed')
+            ip = self._deployment_bridge_ip(bridge, after['bridge'])
+            endpoint = f'http://{ip}:{self.spec.port}'
+            self.host_endpoint = f'http://127.0.0.1:{self._host_port()}'
+            # Existing state-setup clients may cache the endpoint. Do not allow
+            # a changed mapping to silently invalidate one of those clients.
+            if self.host_endpoint != before_host:
+                raise ProviderEnvironmentError('Host endpoint changed during deployment attach')
+            health_host = self._deployment_host_health(service)
+            health_private = self._deployment_network_health(self.network_name, self.container_endpoint, service)
+            health_bridge = self._deployment_network_health('bridge', endpoint, service)
+            self.deployment_network_report = {
+                'service': service, 'container': self.container_name, 'image_id': self.image_id,
+                'bridge_id': bridge['Id'], 'gateway_priority': -1,
+                'host_endpoint': self.host_endpoint, 'private_endpoint': self.container_endpoint,
+                'deployment_endpoint': endpoint, 'host_health_before': health_before,
+                'host_health_after': health_host, 'private_health': health_private,
+                'bridge_health': health_bridge, 'internet_isolated': False,
+            }
+            self._deployment_endpoint, self._deployment_service = endpoint, service
+            return endpoint
+        except BaseException as exc:
+            # The connect command may have changed state even if it timed out.
+            # Close only this owned session, never remove the shared bridge.
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                exc.add_note('Deployment attach cleanup: ' + str(cleanup_error))
+            raise
+
+    def deployment_environment(self) -> dict[str, str]:
+        """Image environment for this checked, temporary deployment only."""
+        if not self._container_created or self._deployment_endpoint is None:
+            raise ProviderEnvironmentError('No verified ServerlEdge deployment endpoint')
+        endpoint = self._deployment_endpoint
+        variables = {
+            'RELIQ_PROVIDER_DEPLOYMENT_ENDPOINT': endpoint,
+            'AWS_ENDPOINT_URL': endpoint, 'AWS_DEFAULT_REGION': 'us-east-1',
+            'AWS_REGION': 'us-east-1', 'AWS_ACCESS_KEY_ID': 'test',
+            'AWS_SECRET_ACCESS_KEY': 'test', 'AWS_EC2_METADATA_DISABLED': 'true',
+            'AWS_ENDPOINT_URL_' + self._deployment_service.upper(): endpoint,
+        }
+        if self._deployment_service == 'dynamodb':
+            tables = getattr(self, 'nosql_tables', {})
+            if not tables:
+                raise ProviderEnvironmentError('Missing deployment DynamoDB table mappings')
+            for logical, physical in tables.items():
+                if (not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', logical)
+                        or not re.fullmatch(r'spec2faas-provider-[A-Za-z0-9_.-]+', physical)):
+                    raise ProviderEnvironmentError('Invalid deployment DynamoDB table mapping')
+                variables['NOSQL_STORAGE_TABLE_' + logical] = physical
+        return variables
+
+    def verify_deployment_endpoint(self) -> dict[str, str]:
+        """Re-attest the live local attachment before a platform invocation."""
+        variables = self.deployment_environment()
+        report = self.deployment_network_report
+        try:
+            bridge = json.loads(self._docker('network', 'inspect', 'bridge'))[0]
+            details = json.loads(self._docker('inspect', self.container_name))[0]
+            networks = details['NetworkSettings']['Networks']
+            if (details['State']['Running'] is not True or details['Image'] != self.image_id
+                    or bridge['Id'] != report['bridge_id']
+                    or set(networks) != {self.network_name, self.control_network_name, 'bridge'}
+                    or networks[self.network_name].get('Gateway') not in ('', None)
+                    or f"http://{self._deployment_bridge_ip(bridge, networks['bridge'])}:{self.spec.port}"
+                        != self._deployment_endpoint
+                    or f'http://127.0.0.1:{self._host_port()}' != self.host_endpoint):
+                raise ProviderEnvironmentError('Provider deployment attachment changed')
+            self._deployment_host_health(self._deployment_service)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ProviderEnvironmentError('Invalid live provider deployment attachment') from exc
+        return variables
 
     def _docker(self, *args: str, timeout: float = 30) -> str:
         try:
@@ -496,6 +692,8 @@ print(json.dumps({'objects': count, 'bytes': total}))
         remove("_network_created", ("network", "rm", self.network_name), "not found")
         remove("_control_network_created", ("network", "rm", self.control_network_name), "not found")
         self.host_endpoint = None
+        self._deployment_endpoint = None
+        self._deployment_service = None
         self.image_id = None
         self._disk_path = None
         if errors:

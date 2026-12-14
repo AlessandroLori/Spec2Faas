@@ -56,6 +56,48 @@ class ProviderGoSdk:
             return "audited_additive_s3_listing"
         raise ProviderGoSdkError("Helper Go originale non compatibile con quello locale")
 
+    # The deployment variant must not change the validated helper on disk,
+    # its hash, its image tag or its existing reuse compatibility policy.
+    # Only the trusted SDK client constructor is adapted, never LLM output.
+    _DEPLOYMENT_BASES = {
+        's3': 'd9c2960b533410e2862595afadb530f73b353c419adfb2bd57709d743bec2aaf',
+        'dynamodb': 'e9277571ba8b67012c4b53e8dd9b1f816b230f34cb29c7b5f9c9bc6b3182baba',
+    }
+
+    def deployment_sources(self) -> dict[str, bytes]:
+        """Return deployment-only sources for the existing vendored SDK image.
+
+        The tiny, audited constructor substitution is guarded by an exact
+        baseline hash and unique anchors. All public helper operations remain
+        byte-identical. Callers must record the returned source hashes and
+        compile these two files instead of the original helper, offline.
+        """
+        original = self.helper.read_bytes()
+        if hashlib.sha256(original).hexdigest() != self._DEPLOYMENT_BASES[self.service]:
+            raise ProviderGoSdkError('Unreviewed helper version for deployment')
+        source = original.decode('utf-8')
+        def replace_once(old, new):
+            nonlocal source
+            if source.count(old) != 1:
+                raise ProviderGoSdkError('Unexpected deployment helper constructor')
+            source = source.replace(old, new, 1)
+        if self.service == 's3':
+            replace_once('if endpoint != "http://floci-aws:4566" {\n'
+                         '\t\treturn nil, fmt.Errorf("Provider S3: missing or unexpected isolated S3 endpoint")\n\t}',
+                         'httpClient, err := reliqDeploymentHTTPClient(endpoint)\n'
+                         '\tif err != nil {\n\t\treturn nil, err\n\t}')
+            replace_once('Region: "us-east-1",', 'Region: "us-east-1", HTTPClient: httpClient,')
+        else:
+            replace_once('if endpoint != "http://floci-aws:4566" || ', 'if ')
+            replace_once('cfg := aws.Config{Region: "us-east-1",',
+                         'httpClient, err := reliqDeploymentHTTPClient(endpoint)\n'
+                         '\tif err != nil { return nil, "", err }\n'
+                         '\tcfg := aws.Config{Region: "us-east-1", HTTPClient: httpClient,')
+        return {
+            self.helper.name: source.encode('utf-8'),
+            'ProviderDeploymentEndpoint.go': self.helper.with_name('ProviderDeploymentEndpoint.go').read_bytes(),
+        }
+
     def _docker(self, args: list[str], *, timeout: float):
         try:
             return subprocess.run([self.docker, *args], capture_output=True,

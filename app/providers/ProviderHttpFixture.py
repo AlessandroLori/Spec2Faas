@@ -195,6 +195,8 @@ class ProviderHttpFixture:
         self.capture_metadata: dict | None = None
         self._capture_suite = None
         self.profile_audit = False
+        self.provider_deployment_audit = False
+        self._provider_bridge_identity: dict | None = None
         self._deployment_bridge_ip: str | None = None
 
     @classmethod
@@ -300,9 +302,100 @@ class ProviderHttpFixture:
                 "NO_PROXY": "", "no_proxy": "", "ALL_PROXY": "", "all_proxy": "",
                 "SSL_CERT_FILE": "/opt/spec2faas-fixture-cert.pem"}
 
+    @property
+    def audit_enabled(self) -> bool:
+        return self.profile_audit or self.provider_deployment_audit
+
+    def _provider_inspect(self, *args) -> dict:
+        result = subprocess.run([self.docker, *args], capture_output=True, text=True,
+                                timeout=15, check=False)
+        try:
+            if result.returncode:
+                raise ValueError("inspect failed")
+            value = json.loads(result.stdout)
+            if not isinstance(value, list) or len(value) != 1:
+                raise ValueError("unexpected inspect response")
+            return value[0]
+        except (ValueError, TypeError) as exc:
+            raise FixtureError("Cannot inspect owned provider HTTPS deployment proxy") from exc
+
+    def attach_provider_bridge(self) -> dict:
+        """Extend the existing, audited provider proxy, not the standalone ReFaaS path."""
+        if (self.session is None or not self.provider_deployment_audit or self.profile_audit
+                or not self._started or self.root is None or self._provider_bridge_identity is not None):
+            raise FixtureError("Provider HTTPS deployment requires an audited owned session")
+        self.session.verify_deployment_endpoint()
+        report = self.session.deployment_network_report
+        if report.get("service") != "s3":
+            raise FixtureError("Provider HTTPS deployment currently requires S3")
+        bridge = self._provider_inspect("network", "inspect", "bridge")
+        before = self._provider_inspect("inspect", self.container)
+        networks = before["NetworkSettings"]["Networks"]
+        if (set(networks) != {self.network_name} or not before["State"]["Running"]
+                or bridge.get("Id") != report.get("bridge_id")):
+            raise FixtureError("Unexpected provider HTTPS proxy network")
+        result = subprocess.run([self.docker, "network", "connect", "--gw-priority=-1", "bridge", self.container],
+                                capture_output=True, text=True, timeout=30, check=False)
+        if result.returncode:
+            raise FixtureError("Cannot attach provider HTTPS proxy: " + result.stderr[-500:])
+        after = self._provider_inspect("inspect", self.container)
+        attached = after["NetworkSettings"]["Networks"]
+        if (set(attached) != {self.network_name, "bridge"} or not after["State"]["Running"]
+                or after["Id"] != before["Id"] or after["Image"] != before["Image"]
+                or any(networks[self.network_name].get(k) != attached[self.network_name].get(k)
+                       for k in ("NetworkID", "IPAddress", "Aliases", "GwPriority", "Gateway"))):
+            raise FixtureError("Provider HTTPS proxy attachment changed unexpectedly")
+        address = ProviderEnvironment._deployment_bridge_ip(bridge, attached["bridge"])
+        self._provider_bridge_identity = {"container_id": after["Id"], "image_id": after["Image"],
+            "bridge_id": bridge["Id"], "endpoint": f"http://{address}:8181",
+            "private_attachment": attached[self.network_name],
+            "public_certificate_sha256": hashlib.sha256((self.root / "cert.pem").read_bytes()).hexdigest(),
+            "server_sha256": hashlib.sha256((self.root / "proxy.py").read_bytes()).hexdigest()}
+        return self.provider_deployment_provenance()
+
+    def provider_deployment_provenance(self) -> dict:
+        """Re-attest both live attachments and the exact replay files before use."""
+        identity = self._provider_bridge_identity
+        if not identity or not self._started or self.root is None or not self.provider_deployment_audit:
+            raise FixtureError("Provider HTTPS deployment proxy not active")
+        self.session.verify_deployment_endpoint()
+        bridge = self._provider_inspect("network", "inspect", "bridge")
+        current = self._provider_inspect("inspect", self.container)
+        networks = current["NetworkSettings"]["Networks"]
+        if (bridge.get("Id") != identity["bridge_id"] or current["Id"] != identity["container_id"]
+                or current["Image"] != identity["image_id"] or not current["State"]["Running"]
+                or set(networks) != {self.network_name, "bridge"}
+                or networks[self.network_name] != identity["private_attachment"]
+                or f"http://{ProviderEnvironment._deployment_bridge_ip(bridge, networks['bridge'])}:8181" != identity["endpoint"]
+                or (self.root / "fixture.bin").read_bytes() != self.data
+                or (self.root / "url.txt").read_bytes() != self.url.encode()
+                or (self.root / "content_type.txt").read_bytes() != self.content_type.encode("ascii")
+                or hashlib.sha256((self.root / "proxy.py").read_bytes()).hexdigest() != identity["server_sha256"]
+                or hashlib.sha256((self.root / "cert.pem").read_bytes()).hexdigest() != identity["public_certificate_sha256"]):
+            raise FixtureError("Provider HTTPS deployment proxy identity changed")
+        return {k: v for k, v in identity.items() if k != "private_attachment"} | {
+            "container_name": self.container, "provider_container": self.session.container_name,
+            "url": self.url, "body_sha256": hashlib.sha256(self.data).hexdigest(),
+            "body_md5": hashlib.md5(self.data).hexdigest(), "body_size": len(self.data),
+            "requested_limits": self.resource_limits, "temporary_smoke_only": True,
+            "network_scope": "serverledge_default_bridge_non_forwarding_fixture"}
+
+    def provider_deployment_environment(self, provenance: dict) -> dict[str, str]:
+        endpoint = provenance["endpoint"]
+        # The provider SDK uses its own direct, endpoint-restricted transport.
+        # Also exclude the emulator IP for ordinary proxy-aware clients.
+        floci = urllib.parse.urlsplit(self.session.deployment_environment()["AWS_ENDPOINT_URL"]).hostname
+        bypass = f"{floci},floci-aws,localhost,127.0.0.1"
+        return {"HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint,
+                "http_proxy": endpoint, "https_proxy": endpoint,
+                "NO_PROXY": bypass, "no_proxy": bypass, "ALL_PROXY": "", "all_proxy": "",
+                "SSL_CERT_FILE": "/opt/spec2faas-fixture-cert.pem"}
+
     def start(self) -> "ProviderHttpFixture":
         if self._temp is not None or self._started or self._network_created:
             raise FixtureError("Fixture already active")
+        if self.provider_deployment_audit and (self.session is None or self.profile_audit):
+            raise FixtureError("Provider deployment audit requires the owned provider session")
         if self.profile_audit and (self.session is not None or self._capture_suite is None):
             raise FixtureError("HTTP profiling audit requires a verified standalone capture")
         try:
@@ -351,7 +444,7 @@ class ProviderHttpFixture:
             f"--memory={limits['memory_limit_bytes'] // 1024**2}m",
             f"--cpus={limits['cpu_quota_cores']:g}",
             "--mount", f"type=bind,src={self.root},dst=/opt/fixture,readonly",
-            *(["--env", "SPEC2FAAS_HTTP_PROFILE_AUDIT=1"] if self.profile_audit else []),
+            *(["--env", "SPEC2FAAS_HTTP_PROFILE_AUDIT=1"] if self.audit_enabled else []),
             "python:3.11-alpine", "python", "-I", "/opt/fixture/proxy.py",
         ]
         try:
@@ -367,7 +460,7 @@ class ProviderHttpFixture:
                     "import socket;s=socket.create_connection(('127.0.0.1',8181),1);s.close()"
                 ], capture_output=True, timeout=5)
                 if ready.returncode == 0:
-                    if self.profile_audit:
+                    if self.audit_enabled:
                         self.successful_responses()
                     return self
                 time.sleep(.1)
@@ -395,8 +488,8 @@ class ProviderHttpFixture:
 
     def successful_responses(self) -> int:
         """Read an in-memory counter on proxy loopback, outside measured windows."""
-        if not self.profile_audit or not self._started:
-            raise FixtureError("HTTP profiling counter not active")
+        if not self.audit_enabled or not self._started:
+            raise FixtureError("HTTP response counter not active")
         result = subprocess.run([self.docker, "exec", self.container, "python", "-I", "-c",
             "import socket; s=socket.create_connection(('127.0.0.1',8182),3); "
             "s.settimeout(3); print(s.makefile('rb').readline(64).decode('ascii').strip()); s.close()"],
@@ -432,6 +525,7 @@ class ProviderHttpFixture:
                 raise FixtureError("Proxy cleanup failed: " + self.container + ": " + (result.stderr or "")[-500:])
             self._started = False
             self._deployment_bridge_ip = None
+            self._provider_bridge_identity = None
         if self._network_created:
             result = subprocess.run([self.docker, "network", "rm", self.network_name],
                                     capture_output=True, text=True, timeout=15, check=False)

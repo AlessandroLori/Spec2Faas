@@ -113,6 +113,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Fase 1: richiede al FaaSDeployer MAF il deployment Go, dopo validazione")
     parser.add_argument("--deploy-http-smoke", action="store_true",
                         help="Solo reuse locale con fixture HTTP: registra, invoca il caso GET originale e rimuove la funzione")
+    parser.add_argument("--deploy-provider-smoke", action="store_true",
+                        help="Solo reuse locale AWS S3/DynamoDB: invoca con l'oracolo originale e rimuove la registrazione temporanea")
     parser.add_argument("--deploy-model", help="Modello Ollama dell'agente FaaSDeployer")
     parser.add_argument("--serverledge-url", help="URL API ServerlEdge (es. http://127.0.0.1:1323)")
     parser.add_argument("--deploy-go-image", help="Immagine locale contenente /executor, usata come base per la nuova immagine custom Go")
@@ -163,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
             scaphandre_url=cfg.scaphandre_url, rapl_access=cfg.rapl_access,
             deploy_language=cfg.deploy_language, deploy_model=cfg.deploy_model,
             **({"deploy_http_smoke": True} if cfg.deploy_http_smoke else {}),
+            **({"deploy_provider_smoke": True} if cfg.deploy_provider_smoke else {}),
             serverledge_url=cfg.serverledge_url, deploy_go_image=cfg.deploy_go_image,
             deploy_function_name=cfg.deploy_function_name,
             deploy_memory_mb=cfg.deploy_memory_mb,
@@ -188,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ServerlEdge:", report["deployment"].get("name"))
         if cfg.deploy_http_smoke:
             print("Smoke HTTP verificato; registrazione rimossa.")
+        if cfg.deploy_provider_smoke:
+            print("Smoke provider verificato; registrazione e risorse temporanee rimosse.")
     print("Report orchestrazione:", path)
     return 0
 
