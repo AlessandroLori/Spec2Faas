@@ -5,14 +5,15 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from app.redataset.Models import FunctionSource, auxiliary_files_sha256
 
 from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 from .ReFaaSCases import ReFaaSCaseExtractor
 from .SeBSCases import SeBSCaseExtractor
+from .LocalAssets import stage_assets
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +72,9 @@ class PythonReferenceRunner:
                    and candidate.source_id in SeBSCaseExtractor.SOURCE_IDS)
         is_sebs_derived = (suite.comparator == SeBSCaseExtractor.DERIVED_COMPARATOR
                            and candidate.source_id in SeBSCaseExtractor.SOURCE_IDS)
-        if not (is_refaas or is_sebs or is_sebs_derived) and (candidate.source_id != self.SOURCE_ID
+        is_sebs_generated = (suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR
+                             and candidate.source_id in SeBSCaseExtractor.SOURCE_IDS)
+        if not (is_refaas or is_sebs or is_sebs_derived or is_sebs_generated) and (candidate.source_id != self.SOURCE_ID
                                            or suite.comparator not in (self.COMPARATOR, HumanEvalCaseExtractor.DYNAMIC_COMPARATOR)):
             raise ValueError("Comparatore o origine dei test non supportati")
         entry = suite.entry_point or candidate.entry_point
@@ -103,6 +106,17 @@ class PythonReferenceRunner:
             original = HumanEvalCaseExtractor().prepare(source)
             if original != suite:
                 raise ValueError("Suite dinamica diversa dai casi originali")
+        if is_sebs_generated:
+            from app.agents.EnvironmentPreparation import EnvironmentPreparation
+            if (python_environment is None and (source.auxiliary_files or EnvironmentPreparation.python_requires_environment(
+                    source.code, source.python_requirements_text))):
+                raise ValueError("Generated suite with external dependencies or local assets requires --prepare-environment")
+            # Hash del file != garanzia che i casi in memoria siano gli stessi.
+            # Il confronto JSON distingue anche bool e int, diversamente da == Python.
+            original = SeBSCaseExtractor().prepare(source)
+            if (original != suite or json.dumps(asdict(original), sort_keys=True, allow_nan=False)
+                    != json.dumps(asdict(suite), sort_keys=True, allow_nan=False)):
+                raise ValueError("Suite generata diversa dai casi registrati")
         if (suite.auxiliary_sha256 is not None
                 and auxiliary_files_sha256(source.auxiliary_files) != suite.auxiliary_sha256):
             raise ValueError("Hash degli asset locali SeBS non coerente")
@@ -130,16 +144,7 @@ class PythonReferenceRunner:
             source_dir.mkdir(mode=0o755)
             (source_dir / "function.py").write_text(source.code, encoding="utf-8")
             (source_dir / "function.py").chmod(0o644)
-            for asset in source.auxiliary_files:
-                path = PurePosixPath(asset.relative_path)
-                if (path.is_absolute() or not path.parts or ".." in path.parts
-                        or any(not part or part.startswith(".") for part in path.parts)
-                        or path.name == "function.py"):
-                    raise ValueError("Percorso asset SeBS non valido")
-                target = source_dir.joinpath(*path.parts)
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-                target.write_bytes(asset.content)
-                target.chmod(0o644)
+            stage_assets(source_dir, source.auxiliary_files)
             command = [sys.executable, "-I", str(self._worker_path)]
             container_name = None
             if python_environment is not None:

@@ -12,6 +12,7 @@ from app.validation.HumanevalCases import HumanEvalCaseExtractor, UnsupportedTes
 from app.validation.ReFaaSCases import ReFaaSCaseExtractor
 from app.validation.SeBSCases import SeBSCaseExtractor
 from app.validation.OutputComparator import ComparisonResult, OutputComparator
+from app.validation.LocalAssets import asset_context
 from app.validation.PythonReference import PythonReferenceRunner, ReferenceRunResult
 
 from .Messages import TranslationRequest, TranslationResult
@@ -96,6 +97,13 @@ class TranslationPipeline:
         except UnsupportedTestFormat as exc:
             return TranslationEvaluation(candidate_id, "unsupported_tests", reason=exc.reason)
 
+        local_assets = (source.auxiliary_files if suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR
+                        else ())
+        if local_assets and self.environment_manager is None:
+            return TranslationEvaluation(candidate_id, "environment_not_ready", len(suite.cases),
+                                         reason="Generated suite with local assets requires --prepare-environment")
+        if isinstance(self.go_runner, DockerGoRunner):
+            self.go_runner.local_assets = local_assets
         python_environment = None
         validation_test_source = original_python_test_source(source, suite)
         if self.environment_manager is not None and self.provider_runtime is None:
@@ -105,15 +113,26 @@ class TranslationPipeline:
             if self.environment_agent is None:
                 raise ValueError("FaaSDeployer non configurato per l'ambiente Python")
             try:
-                python_environment = await self.environment_agent.prepare_environment(
-                    manager=self.environment_manager, language="python",
-                    source=source.code,
-                    entry=suite.entry_point or source.candidate.entry_point,
-                    max_repairs=self.environment_agent.environment_max_repairs,
-                    pip_requirements=source.python_requirements_text,
-                    **({"test_source": validation_test_source}
-                       if validation_test_source is not None else {}),
-                )
+                # A freshly generated suite can share the exact ordinary
+                # Python image prepared by FaaSDeployer (not the coverage layer).
+                prepared = getattr(self.environment_manager, "prepared_test_designer_python", None)
+                if (suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR
+                        and isinstance(prepared, dict) and prepared.get("code_sha256") == suite.source_sha256):
+                    python_environment = prepared
+                    if (python_environment.get("python_image") != python_environment.get("runtime_image_digest")
+                            or self.environment_manager._image_digest(python_environment["python_image"])
+                            != python_environment["runtime_image_digest"]):
+                        raise RuntimeError("Prepared TestDesigner Python image identity mismatch")
+                else:
+                    python_environment = await self.environment_agent.prepare_environment(
+                        manager=self.environment_manager, language="python",
+                        source=source.code,
+                        entry=suite.entry_point or source.candidate.entry_point,
+                        max_repairs=self.environment_agent.environment_max_repairs,
+                        pip_requirements=source.python_requirements_text,
+                        **({"test_source": validation_test_source}
+                           if validation_test_source is not None else {}),
+                    )
             except RuntimeError as exc:
                 return TranslationEvaluation(candidate_id, "environment_not_ready",
                                              len(suite.cases), reason=str(exc))
@@ -145,6 +164,7 @@ class TranslationPipeline:
             source_sha256=source.candidate.source_sha256,
             provider_context=(self.provider_runtime.go_prompt_context()
                               if self.provider_runtime is not None else None),
+            local_asset_context=asset_context(local_assets),
         )
         self.translation_progress("Tentativo 1: inferenza LLM in corso")
         translation = await self.translator.translate(request)

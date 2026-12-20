@@ -12,6 +12,7 @@ class TranslationRequest:
     entry_point: str
     source_sha256: str | None = None
     provider_context: str | None = None
+    local_asset_context: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

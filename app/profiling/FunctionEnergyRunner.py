@@ -209,11 +209,13 @@ class FunctionEnergyRunner:
         for language in ("python", "go"):
             with self.workload_container(workload, language, folders[language]) as (name, container, configuration):
                 path = self._stream(folders[language], workload.cases, 1)
-                _, row = self._call(name, language, path, entry=workload.entry, capture=True,
-                                    configuration=configuration)
-                workload.validate_preflight(language, row["value"])
+                preflight_count=getattr(workload,"preflight_invocations",1)
+                for _ in range(preflight_count):
+                    _, row = self._call(name, language, path, entry=workload.entry, capture=True,
+                                        configuration=configuration)
+                    workload.validate_preflight(language, row["value"])
                 proof = workload.verify_storage_backend()
-                results[language] = {"status": "passed", "invocations": 1,
+                results[language] = {"status": "passed", "invocations": preflight_count,
                                      "container_id": container,
                                      **({"storage_backend_proof": proof} if proof is not None else {}),
                                      **({"application_tmp_proof": configuration.scratch_storage}
@@ -223,7 +225,7 @@ class FunctionEnergyRunner:
                 "languages": results, "workload": workload.provenance()}
 
     def preflight_workload(self, workload) -> dict:
-        """One original invocation per language, without sensors or calibration."""
+        """Oracle preflight per language, without sensors or calibration."""
         if self.docker != workload.docker:
             raise ValueError("Docker runtime mismatch")
         with self.prepared_workload(workload) as folders:

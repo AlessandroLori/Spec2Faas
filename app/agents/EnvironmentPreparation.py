@@ -8,6 +8,7 @@ import shlex
 import os
 import sys
 import subprocess
+import uuid
 from pathlib import Path
 
 
@@ -47,6 +48,15 @@ class EnvironmentPreparation:
         r"(?:(?:==|!=|>=|<=|~=|>|<)[A-Za-z0-9][A-Za-z0-9_.+-]*)?\Z"
     )
     _APK = re.compile(r"[a-z0-9][a-z0-9+_.-]*\Z")
+    PROVIDER_SDK = "boto3==1.44.11"
+    PROVIDER_PYTHON_BASE = "python:3.11-slim-bookworm"
+    # The reviewed SeBS-Flow handler uses the legacy TensorFlow DNN importer.
+    # Preserve the original source/model, not a converted graph or newer API.
+    VIDEO_ANALYSE_SHA256 = "fc3a14593d691bc31449cb7883eff2b8ab6d235528e1775551f5ae3ec4881a48"
+    VIDEO_ANALYSE_OPENCV = "opencv-python-headless==4.11.0.86"
+    _OPENCV_DISTRIBUTIONS = frozenset({
+        "opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless",
+    })
     _MODULE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~+/-]*@[A-Za-z0-9._+!/-]+\Z")
     _GO_IMPORT = re.compile(r'^\s*(?:[A-Za-z_]\w*\s+)?"([^"\n]+)"', re.M)
     _PYTHON_MAP = {
@@ -113,15 +123,27 @@ class EnvironmentPreparation:
                  python_image: str = "python:3.11-alpine",
                  go_image: str = "golang:1.25-alpine",
                  runtime_image: str = "alpine:3.22",
-                 timeout_seconds: float = 600.0) -> None:
+                 timeout_seconds: float = 600.0,
+                 python_package_manager: str = "apk",
+                 python_required_pip: tuple[str, ...] = (),
+                 python_check_executables: bool = False) -> None:
         self.directory = directory.expanduser().resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.docker = docker
+        if python_package_manager not in ("apk", "apt"):
+            raise ValueError("Unsupported Python system package manager")
+        self.validate_packages(pip=list(python_required_pip), apk=[], modules=[])
+        if any("==" not in spec for spec in python_required_pip):
+            raise ValueError("Required Python packages must have exact pins")
+        self.python_package_manager = python_package_manager
+        self.python_required_pip = tuple(python_required_pip)
+        self.python_check_executables = python_check_executables
         self.python_image = python_image
         self.go_image = go_image
         self.runtime_image = runtime_image
         self.timeout_seconds = timeout_seconds
         self.python_result: dict | None = None
+        self.prepared_test_designer_python: dict | None = None
         self.go_result: dict | None = None
 
     @staticmethod
@@ -135,6 +157,16 @@ class EnvironmentPreparation:
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 modules.add(node.module.split(".", 1)[0])
         return sorted(modules)
+
+    @classmethod
+    def python_external_imports(cls, source: str) -> list[str]:
+        return [mod for mod in cls.python_imports(source)
+                if mod not in sys.stdlib_module_names and mod not in sys.builtin_module_names
+                and mod != "__future__"]
+
+    @classmethod
+    def python_requires_environment(cls, source: str, requirements_text: str | None) -> bool:
+        return bool(cls.python_external_imports(source) or cls.python_declared_packages(requirements_text))
 
     @classmethod
     def python_packages(cls, source: str) -> list[str]:
@@ -165,6 +197,19 @@ class EnvironmentPreparation:
         return packages
 
     @classmethod
+    def video_analyse_compatibility(cls, source: str, pip: list[str]) -> list[str]:
+        """Keep the one reviewed TensorFlow graph importer on a compatible wheel.
+
+        Apply the same rule to the initial plan and any dependency retry; cv2
+        distributions share a module and must not coexist in this image.
+        """
+        if hashlib.sha256(source.encode("utf-8")).hexdigest() != cls.VIDEO_ANALYSE_SHA256:
+            return list(pip)
+        retained = [spec for spec in pip if re.split(r"==|!=|>=|<=|~=|>|<", spec, maxsplit=1)[0]
+                    .replace("_", "-").lower() not in cls._OPENCV_DISTRIBUTIONS]
+        return retained + [cls.VIDEO_ANALYSE_OPENCV]
+
+    @classmethod
     def resolved_python_packages(cls, source: str, requirements_text: str | None,
                                  *, test_source: str | None = None) -> list[str]:
         """Usa requirements originali e import statici di funzione e test Python.
@@ -182,9 +227,78 @@ class EnvironmentPreparation:
             imports += cls.python_packages(test_source)
         mapped = sorted({name for name in imports
                          if name.replace("_", "-").lower() not in declared_names})
-        packages = declared + mapped
+        packages = cls.video_analyse_compatibility(source, declared + mapped)
         cls.validate_packages(pip=packages, apk=[], modules=[])
         return packages
+
+    @staticmethod
+    def python_native_executables(source: str) -> list[str]:
+        """Literal argv[0] only, no shell interpretation or execution."""
+        result = set()
+        for node in ast.walk(ast.parse(source)):
+            if (not isinstance(node, ast.Call) or not node.args
+                    or ast.unparse(node.func) not in (
+                        "subprocess.run", "subprocess.Popen", "subprocess.call",
+                        "subprocess.check_call", "subprocess.check_output")
+                    or any(k.arg in ("executable", None) or (k.arg == "shell" and
+                           not (isinstance(k.value, ast.Constant) and k.value.value is False))
+                           for k in node.keywords)):
+                continue
+            arg = node.args[0]
+            if isinstance(arg, (ast.List, ast.Tuple)) and arg.elts:
+                name = arg.elts[0]
+                if (isinstance(name, ast.Constant) and isinstance(name.value, str)
+                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", name.value)):
+                    result.add(name.value)
+        return sorted(result)
+
+    @classmethod
+    def provider_python_requires_environment(cls, source):
+        declared = cls.python_declared_packages(source.python_requirements_text)
+        from app.providers.S3SpecializedOutputs import EXCAMERA_CONTRACTS, fixture_kind
+        return bool(declared or cls.python_external_imports(source.code)
+                    or cls.python_native_executables(source.code) or (getattr(source,"candidate",None) is not None and fixture_kind(source) in EXCAMERA_CONTRACTS))
+
+    @classmethod
+    def provider_python_manager(cls, *, directory, docker="docker"):
+        """Scientific wheels and native libraries use the Debian runtime; old provider suites stay unchanged."""
+        return cls(directory=directory, docker=docker, python_image=cls.PROVIDER_PYTHON_BASE,
+                   python_package_manager="apt", python_required_pip=(cls.PROVIDER_SDK,),
+                   python_check_executables=True, timeout_seconds=1200)
+
+    @classmethod
+    def validate_provider_prepared(cls, source, reference):
+        """Return the immutable ordinary image for extended provider suites, or None for legacy suites."""
+        needed = cls.provider_python_requires_environment(source)
+        base = reference.get("prepared_base") if isinstance(reference, dict) else None
+        tagged = isinstance(base, dict) and base.get("provider_dependency_environment") == "provider-python-dependencies-v1"
+        if not needed:
+            if tagged:
+                raise ValueError("Unexpected provider dependency environment")
+            return None
+        if not tagged:
+            raise ValueError("Missing prepared provider dependency environment")
+        image = base.get("runtime_image_digest")
+        if (base.get("language") != "python" or base.get("status") != "completed"
+                or base.get("code_sha256") != source.candidate.source_sha256
+                or base.get("declared_requirements_sha256") != source.python_requirements_sha256
+                or base.get("python_base") != cls.PROVIDER_PYTHON_BASE
+                or base.get("system_package_manager") != "apt"
+                or not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)
+                or reference.get("image_id") == image
+                or base.get("sdk_version") != cls.PROVIDER_SDK.split("==")[1]
+                or base.get("executables_checked") != cls.python_native_executables(source.code)
+                or type(base.get("pip")) is not list or cls.PROVIDER_SDK not in base["pip"]
+                or type(base.get("apt")) is not list):
+            raise ValueError("Provider dependency environment identity mismatch")
+        cls.validate_packages(pip=base["pip"], apk=[], modules=[])
+        if sorted(cls.video_analyse_compatibility(source.code, base["pip"])) != sorted(base["pip"]):
+            raise ValueError("Video analyse requires the reviewed compatible OpenCV dependency")
+        cls.validate_apt_packages(base["apt"])
+        from app.providers.S3SpecializedOutputs import EXCAMERA_CONTRACTS, fixture_kind
+        if fixture_kind(source) in EXCAMERA_CONTRACTS and not {"libstdc++6","libgcc-s1"}<=set(base["apt"]):
+            raise ValueError("Missing ExCamera native runtime packages")
+        return image
 
     @classmethod
     def go_external_imports(cls, source: str) -> list[str]:
@@ -206,6 +320,12 @@ class EnvironmentPreparation:
             ):
                 raise ValueError("Specifiche dipendenze non autorizzate: " + label)
 
+    @classmethod
+    def validate_apt_packages(cls, apt: list[str]) -> None:
+        cls.validate_packages(pip=[], apk=apt, modules=[])
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name) or name.endswith("-") for name in apt):
+            raise ValueError("Invalid apt package name")
+
     @staticmethod
     def _record(path: Path, data: dict) -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -223,10 +343,55 @@ class EnvironmentPreparation:
             raise RuntimeError("Impossibile ottenere il digest dell'immagine: " + image)
         return result.stdout.decode("utf-8", "replace").strip()
 
+    def coverage_variant(self, manifest: dict, directory: Path) -> dict:
+        """Instrument a resolved Python image without changing its workload dependencies.
+
+        This image is only for TestDesigner; baseline/profiling use the original
+        immutable image. Unique tags avoid collisions with ordinary builds.
+        """
+        image_id = manifest.get("runtime_image_digest")
+        if (manifest.get("language") != "python" or manifest.get("status") != "completed"
+                or not isinstance(image_id, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)):
+            raise ValueError("Invalid prepared Python image for instrumentation")
+        directory.mkdir(parents=True, exist_ok=False)
+        suffix = uuid.uuid4().hex
+        base = f"spec2faas-designer-base:{suffix}"
+        image = f"spec2faas-designer-env:{suffix}"
+        tagged = self._docker(["tag", image_id, base], timeout=20)
+        if tagged.returncode:
+            raise RuntimeError("Cannot tag prepared Python image: " +
+                               tagged.stderr.decode("utf-8", "replace")[-1000:])
+        try:
+            if self._image_digest(base) != image_id:
+                raise RuntimeError("Prepared Python base image identity changed")
+            # Refuse to replace an already installed incompatible coverage
+            # package, which might itself be a workload dependency.
+            dockerfile = directory / "Dockerfile"
+            check = ("import importlib.metadata as m; "
+                     "assert all(d.version == '7.13.3' for d in m.distributions() "
+                     "if (d.metadata.get('Name') or '').lower() == 'coverage')")
+            dockerfile.write_text(
+                f"FROM {base}\n"
+                f"RUN python -c {shlex.quote(check)}\n"
+                "RUN python -m pip install --no-deps --no-cache-dir coverage==7.13.3\n",
+                encoding="utf-8")
+            built = self._docker(["build", "--pull=false", "-t", image, "."], cwd=directory)
+            log = directory / "build.log"
+            log.write_bytes(built.stdout + b"\n" + built.stderr)
+            if built.returncode:
+                raise EnvironmentBuildError("Coverage instrumentation build failed: " +
+                                            self.build_log_excerpt(log, max_chars=2500), log_path=log)
+            result = {"image": image, "image_id": self._image_digest(image),
+                      "base_image_id": image_id, "coverage": "7.13.3"}
+            self._record(directory / "plan.json", result)
+            return result
+        finally:
+            self._docker(["image", "rm", base], timeout=20)
+
     def build(self, *, language: str, source: str, entry: str,
               pip: list[str] | None = None, apk: list[str] | None = None,
               modules: list[str] | None = None, attempt: int = 0,
-              enable_cgo: bool = False) -> dict:
+              enable_cgo: bool = False, apt: list[str] | None = None) -> dict:
         """Prepara solo dipendenze; nessun container di benchmark viene avviato."""
         if (language not in ("python", "go") or type(attempt) is not int
                 or attempt < 0 or type(enable_cgo) is not bool
@@ -234,7 +399,17 @@ class EnvironmentPreparation:
                 or entry == "main"):
             raise ValueError("Lingua o tentativo non valido")
         pip, apk, modules = list(pip or []), list(apk or []), list(modules or [])
+        apt = list(apt or [])
+        if (apt and (language != "python" or self.python_package_manager != "apt")
+                or (language == "python" and self.python_package_manager == "apt" and apk)):
+            raise ValueError("System packages do not match environment package manager")
+        if language == "python":
+            # Validate proposals before applying the source-specific compatibility rule.
+            self.validate_packages(pip=pip, apk=apk, modules=modules)
+            pip = self.video_analyse_compatibility(source, pip)
+            pip += [spec for spec in self.python_required_pip if spec not in pip]
         self.validate_packages(pip=pip, apk=apk, modules=modules)
+        self.validate_apt_packages(apt)
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
         # Uno stesso sorgente può essere proposto piu' volte dall'LLM. Ogni
         # build deve avere i propri log, anche se hash e configurazione sono
@@ -257,11 +432,18 @@ class EnvironmentPreparation:
                     "status": "preparing", "folder": str(folder)}
         self._record(folder / "plan.json", manifest)
         if language == "python":
-            has_packages = bool(pip or apk)
+            has_packages = bool(pip or apk or apt)
             image = f"spec2faas-env-py:{digest[:16]}-{attempt}"
+            if self.python_package_manager == "apt":
+                # Separate tags from the existing Alpine builder, including retries.
+                image = f"spec2faas-env-py-debian:{digest[:16]}-{attempt}"
+                manifest.update(system_package_manager="apt", apt=apt, python_base=self.python_image)
             steps = [f"FROM {self.python_image}"]
             if apk:
                 steps.append("RUN apk add --no-cache " + " ".join(apk))
+            if apt:
+                steps.append("RUN apt-get update && apt-get install -y --no-install-recommends "
+                             + " ".join(apt) + " && rm -rf /var/lib/apt/lists/*")
             if pip:
                 # Il Dockerfile usa /bin/sh: '>' e '<' nei vincoli pip vanno
                 # quotati, altrimenti diventano redirezioni di shell.
@@ -351,12 +533,25 @@ class EnvironmentPreparation:
                                             .decode("utf-8", "replace")[-2400:],
                                             log_path=folder / "runtime-build.log")
         if language == "python":
-            external = [mod for mod in self.python_imports(source)
-                        if mod not in sys.stdlib_module_names and mod not in sys.builtin_module_names
-                        and mod != "__future__"]
+            external = self.python_external_imports(source)
             manifest["imports_checked"] = external
-            if external:
-                statement = "; ".join("import " + mod for mod in external)
+            executables = self.python_native_executables(source) if self.python_check_executables else []
+            statements = ["import " + mod for mod in external]
+            if digest == self.VIDEO_ANALYSE_SHA256:
+                statements += ["import cv2", "import importlib.metadata as m",
+                               "assert m.version('opencv-python-headless') == '4.11.0.86', 'OpenCV compatibility pin mismatch'",
+                               "assert callable(getattr(cv2.dnn, 'readNetFromTensorflow', None)), 'Missing TensorFlow DNN importer'"]
+            if executables:
+                statements += ["import shutil", "assert all(shutil.which(x) for x in "
+                               + repr(executables) + "), 'Missing native executables: ' + str([x for x in "
+                               + repr(executables) + " if not shutil.which(x)])"]
+            if self.python_required_pip:
+                statements += ["import importlib.metadata as m"]
+                for spec in self.python_required_pip:
+                    name, version = spec.split("==", 1)
+                    statements += [f"assert m.version({name!r}) == {version!r}, 'Required SDK version mismatch: {name}'"]
+            if statements:
+                statement = "; ".join(statements)
                 checked = self._docker([
                     "run", "--rm", "--pull=never", "--network=none", "--read-only",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -369,6 +564,10 @@ class EnvironmentPreparation:
                     raise EnvironmentBuildError("Import Python non disponibile: " +
                         (checked.stderr or checked.stdout).decode("utf-8", "replace")[-1600:],
                         log_path=folder / "imports.log")
+            if self.PROVIDER_SDK in self.python_required_pip:
+                manifest["sdk_version"] = self.PROVIDER_SDK.split("==")[1]
+            if self.python_check_executables:
+                manifest["executables_checked"] = executables
             if has_packages:
                 frozen = self._docker(["run", "--rm", "--pull=never", "--network=none",
                                        runtime_image, "python", "-m", "pip", "freeze", "--all"],

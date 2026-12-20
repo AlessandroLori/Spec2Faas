@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .ExecutionModels import ExecutionResult
+from .PythonReferenceWorker import equivalent_generated_json
 from .HumanevalCases import HumanEvalCaseExtractor, PreparedCase, PreparedSuite
 from .ReFaaSCases import ReFaaSCaseExtractor
 from .SeBSCases import SeBSCaseExtractor
@@ -48,7 +49,9 @@ class OutputComparator:
         is_refaas = suite.comparator == ReFaaSCaseExtractor.COMPARATOR
         is_sebs = suite.comparator == SeBSCaseExtractor.COMPARATOR
         is_sebs_derived = suite.comparator == SeBSCaseExtractor.DERIVED_COMPARATOR
-        if not is_dynamic and not is_refaas and not is_sebs and not is_sebs_derived and suite.comparator != self.COMPARATOR:
+        is_sebs_generated = suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR
+        if not (is_dynamic or is_refaas or is_sebs or is_sebs_derived or is_sebs_generated
+                or suite.comparator == self.COMPARATOR):
             raise ValueError("Comparatore non supportato")
         if suite.candidate_id != result.candidate_id or suite.test_sha256 != result.test_sha256:
             raise ValueError("I risultati non appartengono alla suite selezionata")
@@ -89,6 +92,7 @@ class OutputComparator:
                     suite, case, actual.value, result.language)
             else:
                 equivalent = (self._equivalent_refaas(actual.value, case.expected) if is_refaas
+                              else equivalent_generated_json(actual.value, case.expected) if is_sebs_generated
                               else self._equivalent_derived(actual.value, case.expected)
                               if is_sebs_derived else self._equivalent(actual.value, case, language=result.language,
                                                     json_transport=json_transport))

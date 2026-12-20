@@ -4,6 +4,7 @@ import json
 import math
 import os
 import sys
+import types
 
 
 # JSON numbers retain exact mathematical value. Do not disable the process-wide
@@ -61,6 +62,29 @@ def _equivalent_refaas(actual, expected) -> bool:
         except ValueError:
             pass
     return actual == expected
+
+
+def equivalent_generated_json(actual, expected):
+    """Match native JSON structure and values, without Python bool/int coercions."""
+    def native_json(item, depth=0):
+        if depth > 32:
+            return False
+        if item is None or type(item) in (str, bool, int):
+            return True
+        if type(item) is float:
+            return math.isfinite(item)
+        if type(item) is list:
+            return all(native_json(child, depth + 1) for child in item)
+        if type(item) is dict:
+            return all(type(k) is str and native_json(v, depth + 1) for k, v in item.items())
+        return False
+
+    try:
+        return (native_json(actual) and native_json(expected)
+                and json.dumps(actual, sort_keys=True, ensure_ascii=False, allow_nan=False)
+                == json.dumps(expected, sort_keys=True, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError):
+        return False
 
 
 def _restore_expected_tuples(value, paths):
@@ -144,13 +168,18 @@ def _run(payload: dict) -> dict:
     dynamic = payload.get("comparator") == "humaneval_plus_reference_oracle"
     namespace = {"__name__": "__redataset_reference__",
                  "__file__": os.path.join(os.getcwd(), "function.py")}
+    if payload.get("comparator") == "sebs_generated_explicit_json":
+        module = types.ModuleType(namespace["__name__"])
+        module.__file__ = namespace["__file__"]
+        sys.modules[module.__name__] = module
+        namespace = module.__dict__
     try:
         with open(os.devnull, "w", encoding="utf-8") as sink:
             with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                 exec(compile(payload["code"], "<reference.py>", "exec"), namespace)
                 if dynamic:
                     reference, assertion = _dynamic_oracle(payload["tests"])
-                elif payload.get("comparator") not in ("refaas_expected_json", "sebs_original_validate_output", "sebs_derived_explicit_json"):
+                elif payload.get("comparator") not in ("refaas_expected_json", "sebs_original_validate_output", "sebs_derived_explicit_json", "sebs_generated_explicit_json"):
                     exec(compile(payload["tests"], "<tests.py>", "exec"), namespace)
         function = namespace[payload["entry_point"]]
         if not dynamic:
@@ -189,6 +218,9 @@ def _run(payload: dict) -> dict:
                         if (json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
                                 != json.dumps(expected, sort_keys=True, ensure_ascii=False, allow_nan=False)):
                             raise AssertionError("Output SeBS diverso dai test DERIVATI (non originali)")
+                    elif payload.get("comparator") == "sebs_generated_explicit_json":
+                        if not equivalent_generated_json(value, expected):
+                            raise AssertionError("Output SeBS diverso dalla suite GENERATA TestDesigner")
                     elif dynamic:
                         assertion(value, reference(*args), case["atol"])
                     else:

@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 import hashlib
 
+AUXILIARY_DATA_SUFFIXES = frozenset({".html", ".htm", ".txt", ".json", ".csv", ".yaml", ".yml", ".xml",
+                                     ".svg", ".png", ".jpg", ".jpeg", ".gif", ".fasta"})
+
 
 @dataclass(frozen=True, slots=True)
 class FunctionCandidate:

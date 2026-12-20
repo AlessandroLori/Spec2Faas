@@ -18,6 +18,39 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
+from contextlib import contextmanager
+
+
+def _audit_worker_program(entry, *, dependencies=(), call=None):
+    """Embed trusted standard-library worker modules in the isolated proxy.
+
+    No project mounts or additional imports from the host are needed. Load
+    dependencies in order under their standalone names, as before.
+    """
+    folder = Path(__file__).parent
+    parts = []
+    if dependencies:
+        parts.append("import sys, types\n")
+    for module in dependencies:
+        source = (folder / (module + ".py")).read_text(encoding="utf-8")
+        parts.append(
+            f"m = types.ModuleType({module!r})\n"
+            "sys.modules[m.__name__] = m\n"
+            f"exec({source!r}, m.__dict__)\n"
+        )
+    parts.append((folder / (entry + ".py")).read_text(encoding="utf-8"))
+    if call is not None:
+        parts.append(f"\n{call}()")
+    return "".join(parts)
+
+
+def _profile_audit_program(call):
+    return _audit_worker_program(
+        "ProviderProfileAuditWorker",
+        dependencies=("ProviderS3ReadAuditWorker", "ProviderS3AppendAuditWorker",
+                      "ProviderDynamoAuditWorker"),
+        call=call,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,6 +705,219 @@ print(json.dumps({'objects': count, 'bytes': total}))
                 last_error = str(exc)
             time.sleep(0.2)
         raise ProviderEnvironmentError(f"Health di Floci non raggiungibile: {last_error}")
+
+    @contextmanager
+    def s3_read_audit(self, *, image, continuous=False, append_fixture=None, append_read_prefixes=None, allow_ranges=False, write_only=False, large_read_objects=None, fixed_write_keys=None, fixed_profile=None):
+        """One private per-case proxy; Go cannot reach Floci directly.
+
+        Reuse the normal endpoint alias and SDK unchanged. Only the trusted
+        bridge container is dual-homed. Host seeding and snapshots bypass it.
+        Append permission is explicit. Continuous append additionally requires
+        a protected-listing policy and persistent storage.
+        """
+        if (self.spec.provider != 'aws' or self._deployment_endpoint
+                or not self._container_created or not self.host_endpoint
+                or not isinstance(image,str) or not re.fullmatch(r'sha256:[a-f0-9]{64}',image)):
+            raise ProviderEnvironmentError('Read audit requires an owned AWS session')
+        worker = _audit_worker_program('ProviderS3ReadAuditWorker')
+        worker_args = []
+        append_profile = continuous and append_fixture is not None
+        if fixed_write_keys is not None and (large_read_objects is None or continuous!=(fixed_profile is not None)):
+            raise ProviderEnvironmentError('Fixed ExCamera audit requires a matching independent or continuous policy')
+        if fixed_profile is not None and fixed_write_keys is None:
+            raise ProviderEnvironmentError('Fixed profiling policy requires exact keys')
+        if large_read_objects is not None:
+            if append_fixture is not None or allow_ranges or write_only or append_read_prefixes is not None:
+                raise ProviderEnvironmentError('Large asset audit is a separate read-only contract')
+            if continuous and not self.persistent_s3:
+                raise ProviderEnvironmentError('Continuous large audit requires persistent S3')
+            from app.providers.ProviderS3LargeReadAuditWorker import validate_inventory
+            validate_inventory(large_read_objects)
+            worker = _audit_worker_program('ProviderS3LargeReadAuditWorker',
+                dependencies=('ProviderS3ReadAuditWorker',), call='main')
+            worker_args=[json.dumps(large_read_objects,ensure_ascii=True,separators=(',',':'))]
+            if fixed_write_keys is not None:
+                from app.providers.ProviderS3FixedWriteAuditWorker import validate_outputs
+                validate_outputs(large_read_objects,fixed_write_keys)
+                worker = _audit_worker_program('ProviderS3FixedWriteAuditWorker',
+                    dependencies=('ProviderS3ReadAuditWorker', 'ProviderS3LargeReadAuditWorker'),
+                    call='main')
+                worker_args.append(json.dumps(fixed_write_keys,ensure_ascii=True,separators=(',',':')))
+                if fixed_profile is not None:
+                    from app.providers.ProviderS3FixedWriteAuditWorker import validate_profile_policy
+                    validate_profile_policy(large_read_objects,fixed_write_keys,fixed_profile)
+                    worker_args.append(json.dumps(fixed_profile,ensure_ascii=True,separators=(',',':')))
+            elif continuous:worker_args.append('--continuous')
+        if write_only and (append_fixture is None or allow_ranges):
+            raise ProviderEnvironmentError('Write-only audit requires append validation without ranges')
+        if allow_ranges and append_fixture is None:
+            raise ProviderEnvironmentError('Range audit requires append validation')
+        if (append_read_prefixes is not None) != append_profile:
+            raise ProviderEnvironmentError('Continuous append audit requires protected read prefixes')
+        if append_fixture is not None:
+            from app.providers.GeneratedS3Inputs import validate_fixture,object_bytes
+            fixture = validate_fixture(append_fixture)
+            initial = {b['name']: {o['key']:len(object_bytes(o)) for o in b['objects']}
+                       for b in fixture['buckets']}
+            worker_args = [json.dumps(initial,ensure_ascii=True,separators=(',',':'))]
+            if append_profile:
+                if not self.persistent_s3:
+                    raise ProviderEnvironmentError('Continuous append audit requires persistent S3')
+                worker = _profile_audit_program('main_append')
+                worker_args.append(json.dumps(append_read_prefixes,ensure_ascii=True,separators=(',',':')))
+                if write_only:
+                    if len(initial)!=1 or any(initial.values()) or append_read_prefixes:
+                        raise ProviderEnvironmentError('Continuous write-only audit requires one empty bucket and no listing prefixes')
+                    worker_args.append('write-only')
+                elif allow_ranges:
+                    worker_args.append('allow-ranges')
+            else:
+                worker = _audit_worker_program('ProviderS3AppendAuditWorker',
+                    dependencies=('ProviderS3ReadAuditWorker',), call='main')
+                if write_only:
+                    if len(initial)!=1 or any(initial.values()):
+                        raise ProviderEnvironmentError('Write-only audit requires one empty bucket')
+                    worker_args.append('write-only')
+                elif allow_ranges:
+                    worker_args.append("allow-ranges")
+        if continuous and not append_profile and large_read_objects is None:
+            if not self.persistent_s3:
+                raise ProviderEnvironmentError('Continuous audit requires persistent S3')
+            worker = _profile_audit_program('main_read')
+        with self._provider_audit(image=image,worker=worker,worker_args=worker_args,
+                                  continuous=continuous,append_profile=append_profile,label='s3',fixed_profile=fixed_profile is not None) as audit:
+            yield audit
+
+    @contextmanager
+    def dynamodb_audit(self, *, image, physical, profile_policy=None):
+        if (self.spec.provider != 'aws' or self._deployment_endpoint
+                or not self._container_created or not self.host_endpoint
+                or not isinstance(image,str) or not re.fullmatch(r'sha256:[a-f0-9]{64}',image)):
+            raise ProviderEnvironmentError('DynamoDB audit requires an owned AWS session')
+        args=[json.dumps(physical)]
+        if profile_policy is not None:
+            worker = _profile_audit_program('main_dynamodb')
+            args.append(json.dumps(profile_policy,ensure_ascii=True))
+        else:
+            worker = _audit_worker_program('ProviderDynamoAuditWorker',
+                dependencies=('ProviderS3ReadAuditWorker',), call='main')
+        with self._provider_audit(image=image,worker=worker,worker_args=args,
+                                  continuous=profile_policy is not None,append_profile=False,label='dynamodb') as audit:
+            yield audit
+
+    @contextmanager
+    def _provider_audit(self, *, image, worker, worker_args, continuous, append_profile, label, fixed_profile=False):
+        proxy = self.container_name + '-' + label + '-audit-' + uuid.uuid4().hex[:8]
+        disconnected = False
+        attempted = False
+        failure = None
+        try:
+            # Remove the direct route from the untrusted workload network.
+            self._docker('network','disconnect',self.network_name,self.container_name)
+            disconnected = True
+            attempted = True
+            self._docker('run','--detach','--pull=never','--name',proxy,
+                         '--network',self.control_network_name,'--read-only',
+                         '--cap-drop=ALL','--security-opt=no-new-privileges',
+                         '--memory=128m','--pids-limit=32','--cpus=1','--user','65534:65534',
+                         # The local driver defaults to compression, incompatible with one file.
+                         '--log-driver','local','--log-opt','max-size=1m','--log-opt','max-file=1',
+                         '--log-opt','compress=false',
+                         '--entrypoint','python',image,
+                         '-I','-u',*(['-B'] if continuous else []),'-c',worker,self.container_name,*worker_args)
+            self._docker('network','connect','--alias',self.spec.alias,self.network_name,proxy)
+            # Verify the exact set of network attachments, not merely DNS.
+            def networks(name):
+                return set(json.loads(self._docker('inspect','--format',
+                    '{{json .NetworkSettings.Networks}}',name)))
+            if (networks(self.container_name) != {self.control_network_name}
+                    or networks(proxy) != {self.control_network_name,self.network_name}):
+                raise ProviderEnvironmentError(f'Unexpected audited {label.upper()} network topology')
+            if f'http://127.0.0.1:{self._host_port()}' != self.host_endpoint:
+                raise ProviderEnvironmentError('Control endpoint changed during audit')
+            for _ in range(20):
+                try:
+                    self._docker('exec',proxy,'python','-I','-c',
+                        'import socket; socket.create_connection(("127.0.0.1",4566),1).close()',timeout=4)
+                    break
+                except ProviderEnvironmentError:
+                    time.sleep(.1)
+            else:
+                raise ProviderEnvironmentError(f'{label.upper()} audit worker not ready')
+
+            def read_records():
+                running = self._docker('inspect','--format','{{.State.Running}}',proxy)
+                if running != 'true':
+                    raise ProviderEnvironmentError(f'{label.upper()} audit worker stopped')
+                raw = self._docker('logs',proxy,timeout=10)
+                if len(raw.encode()) > 256000:
+                    raise ProviderEnvironmentError(f'{label.upper()} audit log exceeds bound')
+                try:
+                    records = [json.loads(line) for line in raw.splitlines()]
+                    if any(type(r) is not dict for r in records):
+                        raise ValueError('invalid record')
+                except ValueError as exc:
+                    raise ProviderEnvironmentError(f'Unparseable {label.upper()} audit log') from exc
+                if any(r.get('operation') == 'upstream_error' for r in records):
+                    raise ProviderEnvironmentError(f'{label.upper()} audit upstream request failed')
+                return records
+            if continuous:
+                def read_counters(*, reset=False):
+                    if reset and not append_profile and not fixed_profile and label!='dynamodb':
+                        raise ProviderEnvironmentError("Only continuous append audit supports point reset")
+                    if self._docker('inspect','--format','{{.State.Running}}',proxy) != 'true':
+                        raise ProviderEnvironmentError(f'{label.upper()} continuous audit worker stopped')
+                    raw = self._docker('exec',proxy,'python','-I','-c',
+                        'import http.client; c=http.client.HTTPConnection("127.0.0.1",4566,timeout=5); c.request('
+                        + repr("POST" if reset else "GET") + ',' + repr('/__spec2faas_dynamodb_profile_audit' if label=='dynamodb' else '/__spec2faas_s3_profile_audit') + '); r=c.getresponse(); assert r.status==200; print(r.read(256001).decode())',
+                        timeout=10)
+                    if len(raw.encode()) > 256000:
+                        raise ProviderEnvironmentError(f'{label.upper()} aggregate audit exceeds bound')
+                    data = json.loads(raw)
+                    if label=='dynamodb':
+                        if (type(data) is not dict or set(data)!={'matched','bad','ids'}
+                                or type(data.get('matched')) is not int or data.get('bad') is not False
+                                or type(data.get('ids')) is not list or len(data['ids'])>4096):
+                            raise ProviderEnvironmentError('Invalid DynamoDB continuous audit')
+                        return data
+                    if (type(data) is not dict or data.get('overflow') is not False
+                            or type(data.get('counts')) is not dict or len(data['counts']) > 256
+                            or any(type(v) is not int or v < 1 for v in data['counts'].values())):
+                        raise ProviderEnvironmentError('Invalid or overflowed S3 aggregate audit')
+                    if append_profile:
+                        from app.providers.ProviderProfileAuditWorker import MAX_PROFILE_OBJECTS, MAX_PROFILE_BYTES
+                        if (not isinstance(data.get('keys_sha256'),str) or not re.fullmatch(r'[a-f0-9]{64}',data['keys_sha256'])
+                                or type(data.get('objects')) is not int or not 0 <= data['objects'] <= MAX_PROFILE_OBJECTS
+                                or type(data.get('bytes')) is not int or not 0 <= data['bytes'] <= MAX_PROFILE_BYTES):
+                            raise ProviderEnvironmentError('Invalid append audit inventory counters')
+                        return data
+                    return data['counts']
+                yield proxy, read_counters
+            else:
+                yield read_records
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            errors = []
+            if attempted:
+                try:
+                    self._docker('rm','-f',proxy,timeout=15)
+                except ProviderEnvironmentError as exc:
+                    if 'no such container' not in str(exc).lower():
+                        errors.append(str(exc))
+            if disconnected:
+                try:
+                    self._docker('network','connect','--alias',self.spec.alias,
+                                 self.network_name,self.container_name)
+                except ProviderEnvironmentError as exc:
+                    errors.append(str(exc))
+            if errors:
+                message = 'S3 audit cleanup incomplete: ' + '; '.join(errors)
+                if failure is not None:
+                    failure.add_note(message)
+                else:
+                    raise ProviderEnvironmentError(message)
 
     def close(self) -> None:
         errors = []

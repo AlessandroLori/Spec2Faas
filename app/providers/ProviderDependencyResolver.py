@@ -188,6 +188,30 @@ class ProviderDependencyResolver:
                      wrapper_services == {"s3"} and
                      candidate.source_id in ("sebs-master", "sebs-feature-workflows"))
         reason = "static_python_and_original_wrappers"
+        if provider=="aws" and known==("dynamodb",) and source.tests and candidate.test_path.endswith('_generated_cases.json'):
+            from app.validation.GeneratedTestSuite import read_existing
+            from app.providers.GeneratedDynamoInputs import PUBLISHED,source_supported,original_wrapper,validate_document
+            document=read_existing(source)
+            if document is not None and document.get('provenance')==PUBLISHED:
+                dep=ProviderDependency(provider,known,"supported","generated_dynamodb",tuple(sorted(evidence)),requirements,
+                                       "sebs_multicloud_prefer_aws")
+                if not source_supported(source,dep,published=True):
+                    raise ProviderDependencyError("Generated DynamoDB source no longer satisfies its contract")
+                validate_document(source,document,wrapper=original_wrapper(self.repository,source))
+                return dep
+        if supported and source.tests and candidate.test_path.endswith('_generated_cases.json'):
+            from app.validation.GeneratedTestSuite import read_existing
+            from app.providers.GeneratedS3Inputs import PUBLISHED_PROVENANCES, APPEND_PUBLISHED_PROVENANCE, source_supported, original_wrapper, validate_s3_document
+            document = read_existing(source)
+            if document is not None and document.get('provenance') in PUBLISHED_PROVENANCES:
+                validate_s3_document(source, document, wrapper=original_wrapper(self.repository, source))
+                append_only = document['provenance'] == APPEND_PUBLISHED_PROVENANCE
+                detection = "generated_s3_append" if append_only else "generated_s3_read_only"
+                dep = ProviderDependency(provider, known, "supported", detection,
+                                         tuple(sorted(evidence)), requirements, "sebs_multicloud_prefer_aws")
+                if not source_supported(source, dep, published=True, append_only=append_only):
+                    raise ProviderDependencyError("Generated S3 source no longer satisfies its contract")
+                return dep
         if supported:
             # Il servizio puo' essere emulato, ma il generatore del benchmark
             # potrebbe avere effetti collaterali/asset non ancora supportati.

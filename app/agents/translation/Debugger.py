@@ -183,6 +183,8 @@ class TranslationDebugger(Executor):
             "Provide the entire corrected Go source."
             + ("\n<provider_contract>\n" + request.provider_context + "\n</provider_contract>"
                if request.provider_context else "")
+            + ("\n<local_data_assets>\n" + request.local_asset_context + "\n</local_data_assets>"
+               if request.local_asset_context else "")
         )
 
     @staticmethod
@@ -207,6 +209,8 @@ class TranslationDebugger(Executor):
             "Provide the entire corrected Go source."
             + ("\n<provider_contract>\n" + request.provider_context + "\n</provider_contract>"
                if request.provider_context else "")
+            + ("\n<local_data_assets>\n" + request.local_asset_context + "\n</local_data_assets>"
+               if request.local_asset_context else "")
         )
 
 

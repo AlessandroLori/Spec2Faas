@@ -6,6 +6,8 @@ The host reads data from the existing asset archive; it never executes input.py.
 from __future__ import annotations
 
 import csv
+import os
+import tempfile
 import hashlib
 import json
 import re
@@ -32,6 +34,164 @@ class ProviderAssetSetup:
     @classmethod
     def archive_path(cls, repository) -> Path:
         return repository.root.parent / cls.ARCHIVE
+
+    # External acquisition is supplemental: never rewrite the historical ZIP
+    # or pretend that the downloaded graph was part of that archive.
+    VIDEO_BENCHMARK = '600.workflows/650.vid'
+    EXCAMERA_BENCHMARK = '600.workflows/680.excamera'
+    MODEL_NAME = 'frozen_inference_graph.pb'
+    MODEL_SHA256 = 'e12cca9868c73f83940adafdcb18cda429ff398454505a721f95277b728c82af'
+    MODEL_ARCHIVE_SHA256 = '0f898f96d6c416de192c516fb6fa773ae9f5ee253eb2ab4015445fbd6eb0ab76'
+    MODEL_URL = ('https://storage.googleapis.com/download.tensorflow.org/models/object_detection/'
+                 'faster_rcnn_resnet50_coco_2018_01_28.tar.gz')
+    MODEL_CONFIG = 'faster_rcnn_resnet50_coco_2018_01_28.pbtxt'
+    MODEL_CONFIG_SHA256 = '2df77d1c844f1f3e740256d74151c03b9207280ed6fb49fba0e7d76af416c9b2'
+    EXTERNAL_CATALOG = 'catalog/external_assets.json'
+    WORKFLOW_ASSET_LIMIT = 128 * 1024 * 1024
+
+    @classmethod
+    def _contained(cls, root, relative):
+        root = Path(root).resolve()
+        target = root / cls._path(relative)
+        if not target.resolve().is_relative_to(root):
+            raise ValueError('Asset path escapes ReDataset')
+        return target
+
+    @classmethod
+    def _model_entry(cls, size):
+        if type(size) is not int or not 0 < size <= cls.WORKFLOW_ASSET_LIMIT:
+            raise ValueError('Invalid original graph size')
+        sha = cls.MODEL_SHA256
+        return {'source_id':'sebs-data-workflows', 'branch':'workflows',
+                'benchmark_key':cls.VIDEO_BENCHMARK,
+                'source_path':cls.VIDEO_BENCHMARK+'/'+cls.MODEL_NAME,
+                'dataset_path':f'assets/by_sha256/{sha[:2]}/{sha}__{cls.MODEL_NAME}',
+                'sha256':sha, 'size_bytes':size, 'type':'model_or_model_config',
+                'origin_url':cls.MODEL_URL, 'origin_archive_sha256':cls.MODEL_ARCHIVE_SHA256,
+                'license_status':'not_individually_verified'}
+
+    @staticmethod
+    def _checked_stream(stream, size, sha, *, output=None):
+        digest=hashlib.sha256()
+        total=0
+        while chunk := stream.read(1024*1024):
+            total+=len(chunk)
+            if total>size:
+                raise ValueError('Asset exceeds attested size')
+            digest.update(chunk)
+            if output is not None:
+                output.write(chunk)
+        if total!=size or digest.hexdigest()!=sha:
+            raise ValueError('Asset SHA-256 or size differs from catalogue')
+
+    @classmethod
+    def _external_entries(cls, repository):
+        path=cls._contained(repository.root,cls.EXTERNAL_CATALOG)
+        if not path.exists():
+            return []
+        rows=json.loads(path.read_text(encoding='utf-8'))
+        if (type(rows) is not list or len(rows)!=1 or type(rows[0]) is not dict
+                or rows[0]!=cls._model_entry(rows[0].get('size_bytes'))):
+            raise ValueError('Unrecognized external workflow asset catalogue')
+        return rows
+
+    @classmethod
+    def import_video_model(cls, repository, source_file):
+        """One-time import from any path; runtime uses only dataset-relative identity."""
+        source=Path(source_file)
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        entry=cls._model_entry(source.stat().st_size)
+        existing=cls._external_entries(repository)
+        if existing and existing!=[entry]:
+            raise ValueError('Conflicting external asset catalogue')
+        target=cls._contained(repository.root,entry['dataset_path'])
+        target.parent.mkdir(parents=True,exist_ok=True)
+        if target.exists():
+            with target.open('rb') as stream:
+                cls._checked_stream(stream,entry['size_bytes'],entry['sha256'])
+            with source.open('rb') as stream:
+                cls._checked_stream(stream,entry['size_bytes'],entry['sha256'])
+        else:
+            temp=None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as out, source.open('rb') as stream:
+                    temp=Path(out.name)
+                    cls._checked_stream(stream,entry['size_bytes'],entry['sha256'],output=out)
+                # Atomic, no overwrite even if another import races.
+                os.link(temp,target)
+                target.chmod(0o644)
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        catalog=cls._contained(repository.root,cls.EXTERNAL_CATALOG)
+        if not existing:
+            temp=None
+            try:
+                with tempfile.NamedTemporaryFile(dir=catalog.parent,mode='w',encoding='utf-8',delete=False) as out:
+                    temp=Path(out.name)
+                    json.dump([entry],out,indent=2,sort_keys=True)
+                    out.write('\n')
+                os.link(temp,catalog)
+                catalog.chmod(0o644)
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        return entry
+
+    @classmethod
+    def workflow_asset(cls, repository, benchmark, name, *, source_id="sebs-data-workflows"):
+        """Resolve one reviewed original asset from extracted data or the original ZIP."""
+        cls._path(benchmark); cls._path(name)
+        path=benchmark+'/'+name
+        if source_id=='sebs-data-workflows' and benchmark==cls.VIDEO_BENCHMARK and name==cls.MODEL_NAME:
+            rows=cls._external_entries(repository)
+            if not rows:
+                raise FileNotFoundError('Import the original model into ReDataset first')
+            row=rows[0]
+            target=cls._contained(repository.root,row['dataset_path'])
+            with target.open('rb') as stream:
+                cls._checked_stream(stream,row['size_bytes'],row['sha256'])
+            # Return a path for the large graph, never base64 or LLM data.
+            return row,target
+        with cls._contained(repository.root,'catalog/asset_occurrences.csv').open(newline='',encoding='utf-8') as stream:
+            rows=[r for r in csv.DictReader(stream) if r['source_id']==source_id
+                  and r['benchmark_key']==benchmark and r['source_path']==path]
+        if len(rows)!=1:
+            raise ValueError('Missing or ambiguous workflow asset: '+path)
+        row=rows[0]; size=int(row['size_bytes']); sha=row['sha256']
+        if not 0 < size <= cls.WORKFLOW_ASSET_LIMIT or not re.fullmatch('[a-f0-9]{64}',sha):
+            raise ValueError('Invalid workflow asset metadata')
+        if benchmark==cls.VIDEO_BENCHMARK and name==cls.MODEL_CONFIG and sha!=cls.MODEL_CONFIG_SHA256:
+            raise ValueError('Unexpected original Faster R-CNN configuration')
+        member=row['asset_zip_member']
+        target=cls._contained(repository.root, member)
+        if target.is_file():
+            with target.open('rb') as stream:
+                cls._checked_stream(stream,size,sha)
+            return row,target
+        archive=cls.archive_path(repository)
+        import io
+        with zipfile.ZipFile(archive) as z:
+            infos=[i for i in z.infolist() if i.filename==member]
+            if len(infos)!=1 or infos[0].is_dir() or infos[0].file_size!=size:
+                raise ValueError('Invalid or ambiguous workflow ZIP member')
+            buffer=io.BytesIO()
+            with z.open(infos[0]) as stream:
+                cls._checked_stream(stream,size,sha,output=buffer)
+        return row,buffer.getvalue()
+
+    @classmethod
+    def check_video_assets(cls, repository):
+        return [cls.workflow_asset(repository,cls.VIDEO_BENCHMARK,name)[0]
+                for name in (cls.MODEL_NAME,cls.MODEL_CONFIG,'video_test.mp4')]
+
+    @classmethod
+    def check_excamera_assets(cls, repository):
+        return [cls.workflow_asset(repository,cls.EXCAMERA_BENCHMARK,name)[0]
+                for name in ('vpxenc','vpxdec','xc-terminate-chunk','xc-dump','xc-enc',
+                             'xc-decode-bundle','xc-framesize','xc-merge',
+                             *(f'vid/{i:08d}.y4m' for i in range(7)))]
 
     def __init__(self, repository, source, *, profile: ProviderRuntimeProfile):
         self.profile = profile
@@ -130,3 +290,28 @@ class ProviderAssetSetup:
                 **({'go_auxiliary_manifest': {name: hashlib.sha256(data).hexdigest()
                                              for name, data in self.go_auxiliary_files.items()}}
                    if any(s.repository_auxiliary for s in self.profile.auxiliary_files) else {})}
+
+
+def main():
+    import argparse
+    from app.redataset import ReDatasetRepository
+    parser=argparse.ArgumentParser(description='Import and verify original workflow assets')
+    parser.add_argument('--dataset-root',type=Path)
+    sub=parser.add_subparsers(dest='operation',required=True)
+    imp=sub.add_parser('import-video-model')
+    imp.add_argument('model',type=Path)
+    sub.add_parser('check-video')
+    sub.add_parser('check-excamera')
+    args=parser.parse_args()
+    repo=ReDatasetRepository(args.dataset_root)
+    if args.operation=='import-video-model':
+        result=ProviderAssetSetup.import_video_model(repo,args.model)
+    elif args.operation=='check-video':
+        result=ProviderAssetSetup.check_video_assets(repo)
+    else:
+        result=ProviderAssetSetup.check_excamera_assets(repo)
+    print(json.dumps(result,indent=2))
+
+
+if __name__=='__main__':
+    main()

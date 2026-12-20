@@ -8,6 +8,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from contextlib import ExitStack
 
 from app.RunTranslation import (
     _close_client, check_ollama, save_report, select_candidate,
@@ -39,6 +40,10 @@ def _compact_execution(execution) -> dict | None:
         "execution_seconds": execution.execution_seconds,
         "executed_cases": len(execution.cases),
         "error_message": execution.error_message,
+        **({"provider_cases":[{"case_id":c.case_id,"status":c.status,"value":c.value,
+                              "error_message":c.error_message,"evidence":c.provider_evidence}
+                             for c in execution.cases]}
+           if any(getattr(c,"provider_evidence",None) is not None for c in execution.cases) else {}),
     }
 
 
@@ -136,6 +141,9 @@ def save_debug_report(
             "comparison": _compact_comparison(item.comparison),
             "reason": item.reason,
         })
+    if result.initial.execution is not None and any(
+            getattr(c,"provider_evidence",None) is not None for c in result.initial.execution.cases):
+        report["execution"] = _compact_execution(result.initial.execution)
     report["schema_version"] = 2
     report["translation_generations"] = translation_trace
     report["final_status"] = result.status
@@ -186,6 +194,7 @@ async def run_once(
     environment_max_repairs: int = 10, debug_strategy: str = "linear",
     prompt_translator: str = "baseline", prompt_debugger: str = "baseline",
     prompt_feedback: str = "baseline", provider_runtime=None, http_fixture=None,
+    prepared_python_environment: dict | None = None,
 ) -> tuple[DebugPipelineEvaluation, Path]:
     """Seleziona task e modelli prima dell'esecuzione, senza routing LLM."""
     if debug_strategy not in ("linear", "checkpoint"):
@@ -260,12 +269,18 @@ async def run_once(
         translation_client if environment_directory is None or environment_model in (None, model)
         else OllamaChatClient(model=environment_model, host=ollama_host)
     )
+    if prepared_python_environment is not None and (environment_directory is None or provider_runtime is not None):
+        raise ValueError("Prepared TestDesigner image requires ordinary environment preparation")
     manager = None
     agent = None
     if environment_directory is not None:
         from app.agents.EnvironmentPreparation import EnvironmentPreparation
         from app.agents.FaaSDeployer import FaasDeployer
         manager = EnvironmentPreparation(directory=environment_directory)
+        if prepared_python_environment is not None:
+            manager.prepared_test_designer_python = prepared_python_environment
+            manager.python_result = prepared_python_environment
+            manager._record(manager.directory / "current_python.json", prepared_python_environment)
         agent = FaasDeployer(llm=environment_model or model, model_client=environment_client)
         agent.environment_max_repairs = environment_max_repairs
     try:
@@ -517,6 +532,11 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         "--ollama-host", default=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
     )
     parser.add_argument("--output-dir", required=not requested, type=Path)
+    provider_draft=parser.add_mutually_exclusive_group()
+    provider_draft.add_argument("--generated-s3-draft", type=Path,
+                        help="Experimental validated TestDesigner S3 draft (tests.json); no publication or profiling")
+    provider_draft.add_argument("--generated-dynamodb-draft", type=Path,
+                        help="Experimental validated DynamoDB draft (tests.json); no publication or profiling")
     parser.add_argument("--model-timeout", type=float, default=300.0,
                         help="Timeout Translator in secondi; -1 disattiva il timeout applicativo")
     parser.add_argument("--translator-retries", type=int, default=2,
@@ -548,23 +568,33 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     try:
-        result, folder = asyncio.run(run_once(
-            task_id=args.task_id, model=args.model, debug_model=args.debug_model,
-            ollama_host=args.ollama_host, output_dir=args.output_dir,
-            debug_attempts=args.debug_attempts,
-            ollama_think=True if args.ollama_think else (False if args.ollama_no_think else None),
-            translator_num_predict=args.translator_num_predict,
-            translator_retries=args.translator_retries,
-            translator_retry_no_think=args.translator_retry_no_think,
-            debugger_num_predict=args.debugger_num_predict,
-            ollama_num_ctx=args.ollama_num_ctx,
-            debug_strategy=args.debug_strategy,
-            prompt_translator=args.prompt_translator,
-            prompt_debugger=args.prompt_debugger,
-            prompt_feedback=args.prompt_feedback,
-            model_timeout_seconds=args.model_timeout,
-            debug_timeout_seconds=args.debug_timeout,
-        ))
+        with ExitStack() as stack:
+            runtime = None
+            if args.generated_s3_draft is not None or args.generated_dynamodb_draft is not None:
+                from app.providers.ProviderTestRuntime import ProviderTestRuntime
+                repository = ReDatasetRepository()
+                source = repository.load_source(select_candidate(repository,args.task_id))
+                runtime = stack.enter_context(ProviderTestRuntime(repository=repository,source=source,
+                    generated_s3_draft=args.generated_s3_draft,allow_append_draft=True,
+                    **({"generated_dynamo_draft":args.generated_dynamodb_draft} if args.generated_dynamodb_draft is not None else {})))
+            result, folder = asyncio.run(run_once(
+                task_id=args.task_id, model=args.model, debug_model=args.debug_model,
+                ollama_host=args.ollama_host, output_dir=args.output_dir,
+                debug_attempts=args.debug_attempts,
+                ollama_think=True if args.ollama_think else (False if args.ollama_no_think else None),
+                translator_num_predict=args.translator_num_predict,
+                translator_retries=args.translator_retries,
+                translator_retry_no_think=args.translator_retry_no_think,
+                debugger_num_predict=args.debugger_num_predict,
+                ollama_num_ctx=args.ollama_num_ctx,
+                debug_strategy=args.debug_strategy,
+                prompt_translator=args.prompt_translator,
+                prompt_debugger=args.prompt_debugger,
+                prompt_feedback=args.prompt_feedback,
+                model_timeout_seconds=args.model_timeout,
+                debug_timeout_seconds=args.debug_timeout,
+                **({"provider_runtime":runtime} if runtime is not None else {}),
+            ))
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ERRORE: {exc}", file=sys.stderr)
         return 2

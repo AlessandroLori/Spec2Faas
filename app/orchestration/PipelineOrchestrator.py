@@ -23,7 +23,9 @@ from app.profiling.FunctionCombinedRunner import FunctionCombinedRunner
 from app.profiling.ProfilingWorkload import ProviderWorkload, HttpFixtureWorkload
 from app.redataset import ReDatasetRepository
 from app.validation.DockerGoRunner import DockerGoRunner
-from app.validation.HumanevalCases import HumanEvalCaseExtractor, original_python_test_source
+from app.validation.HumanevalCases import HumanEvalCaseExtractor, UnsupportedTestFormat, original_python_test_source
+from app.validation.GeneratedTestSuite import source_contract
+from app.RunTestDesigner import DEFAULT_PYTHON_IMAGE, design_tests
 from app.validation.OutputComparator import OutputComparator
 from app.validation.PythonReference import PythonReferenceRunner
 from app.validation.ReFaaSCases import ReFaaSCaseExtractor
@@ -225,7 +227,9 @@ def revalidate_existing(source, suite, go_path: Path, entry: str,
         runtime_image=info.get("go_image") or "alpine:3.22",
         go_modules_enabled=info.get("go_modules_enabled", False),
         go_cgo_enabled=info.get("go_cgo_enabled", False),
-        **({"http_fixture": http_fixture} if http_fixture is not None else {}))
+        **({"http_fixture": http_fixture} if http_fixture is not None else {}),
+        **({"local_assets": source.auxiliary_files} if getattr(suite, "comparator", None) == SeBSCaseExtractor.GENERATED_COMPARATOR
+           and getattr(source, "auxiliary_files", ()) else {}))
     problem = runner.preflight()
     if problem:
         raise RuntimeError("Docker per la validazione non disponibile: " + problem)
@@ -281,7 +285,30 @@ class PipelineOrchestrator:
                   deployer_debug_attempts: int = 5, deploy_http_smoke: bool = False,
                   deploy_provider_smoke: bool = False,
                   prepare_environment: bool = False, environment_model: str | None = None,
-                  environment_max_repairs: int = 10) -> tuple[dict, Path]:
+                  environment_max_repairs: int = 10,
+                  generate_missing_tests: bool = False, designer_model: str | None = None,
+                  min_line_coverage: float = 80.0, designer_attempts: int = 5,
+                  designer_num_predict: int | None = None,
+                  designer_timeout_docker: float = 30.0,
+                  designer_python_image: str = DEFAULT_PYTHON_IMAGE) -> tuple[dict, Path]:
+        if (type(generate_missing_tests) is not bool
+                or type(designer_attempts) is not int or not 0 <= designer_attempts <= 30
+                or type(min_line_coverage) not in (int, float)
+                or not math.isfinite(min_line_coverage) or not 0 < min_line_coverage <= 100
+                or type(designer_timeout_docker) not in (int, float)
+                or not math.isfinite(designer_timeout_docker) or designer_timeout_docker <= 0
+                or (designer_num_predict is not None and
+                    (type(designer_num_predict) is not int or designer_num_predict == 0 or designer_num_predict < -1))
+                or not isinstance(designer_python_image, str) or not designer_python_image.strip()
+                or (designer_model is not None and
+                    (not isinstance(designer_model, str) or not designer_model.strip()))):
+            raise ValueError("Configurazione TestDesigner non valida")
+        if not generate_missing_tests and (designer_model is not None or min_line_coverage != 80.0
+                or designer_attempts != 5 or designer_num_predict is not None
+                or designer_timeout_docker != 30.0 or designer_python_image != DEFAULT_PYTHON_IMAGE):
+            raise ValueError("Le opzioni TestDesigner richiedono --generate-missing-tests")
+        if generate_missing_tests and mode != "translate":
+            raise ValueError("--generate-missing-tests richiede --mode translate")
         if (type(prepare_environment) is not bool or type(environment_max_repairs) is not int
                 or environment_max_repairs < -1):
             raise ValueError("Configurazione preparazione ambienti non valida")
@@ -401,6 +428,89 @@ class PipelineOrchestrator:
         )
         selected_source = repository.load_source(candidate_id)
         dependency = ProviderDependencyResolver(repository).resolve(selected_source)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        run_id = timestamp + "_" + uuid.uuid4().hex[:8]
+        task_dir = root / task_id.replace("/", "-")
+        directory = task_dir / "orchestration" / run_id
+
+        designer_stage = None
+        prepared_designer_environment = None
+
+        async def generate_for_selected_source():
+            self.progress("[TestDesigner] Suite assente: generazione prima del Translator")
+            directory.mkdir(parents=True, exist_ok=False)
+            designed, designer_report = await design_tests(
+                repository, selected_source, output_dir=directory / "test-designer",
+                model=designer_model or model, min_line_coverage=min_line_coverage,
+                designer_attempts=designer_attempts, ollama_host=ollama_host,
+                ollama_num_ctx=ollama_num_ctx,
+                ollama_think=True if ollama_think else (False if ollama_no_think else None),
+                designer_num_predict=designer_num_predict, model_timeout=model_timeout,
+                timeout_docker=designer_timeout_docker, python_image=designer_python_image,
+                environment_model=environment_model or model, environment_max_repairs=environment_max_repairs)
+            self.progress(f"[TestDesigner] {designed['status']}; report: {designer_report}")
+            return {**designed, "report_path": str(designer_report)}
+
+        def record_design_failure(error):
+            failure_report = {
+                "schema_version": 1, "kind": "function_translation_validation_profiling_orchestration",
+                "run_id": run_id, "task_id": task_id, "candidate_id": candidate_id,
+                "mode": mode, "status": "failed", "stage": "test_designer",
+                "source": {"sha256": selected_source.candidate.source_sha256},
+                "test_designer": designer_stage or {"status": "failed"},
+                "validation": {"status": "not_started"},
+                "translation": {"status": "not_started"},
+                "profiling": {"status": "disabled" if no_profile else "not_started"},
+                "deployment": {"status": "disabled" if deploy_language == "none" else "not_started"},
+                "error": {"type": type(error).__name__, "message": str(error)},
+                "finished_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            if directory.is_dir():
+                write_json_atomic(directory / "report.json", failure_report)
+            self.progress(f"[TestDesigner] Report orchestrazione: {directory / 'report.json'}")
+
+        from app.providers.GeneratedS3Inputs import source_supported, APPEND_CONTRACT
+        missing_s3_candidate = (dependency.status == "unsupported" and generate_missing_tests
+                                and not selected_source.tests and not selected_source.candidate.test_path)
+        missing_s3_read = missing_s3_candidate and source_supported(selected_source, dependency)
+        missing_s3_append = (missing_s3_candidate and not missing_s3_read
+                             and source_supported(selected_source, dependency, append_only=True))
+        missing_s3 = missing_s3_read or missing_s3_append
+        generated_s3_append = missing_s3_append or dependency.detection == "generated_s3_append"
+        generated_s3 = missing_s3 or dependency.detection in ("generated_s3_read_only", "generated_s3_append")
+        from app.providers.GeneratedDynamoInputs import source_supported as dynamo_supported, CONTRACT as DYNAMO_CONTRACT, AUDIT as DYNAMO_AUDIT
+        missing_dynamo=missing_s3_candidate and dynamo_supported(selected_source,dependency)
+        generated_dynamo=missing_dynamo or dependency.detection=="generated_dynamodb"
+        if generated_dynamo:
+            if deploy_language!="none" or deploy_provider_smoke or deploy_http_smoke or provider_fixture is not None or http_fixture_path is not None:
+                raise ValueError("Generated DynamoDB does not support deployment or original fixtures")
+            if mode=="translate" and not no_profile:
+                raise ValueError("Generated DynamoDB translation requires --no-profile; profile validated revision via reuse")
+            if mode=="reuse" and not no_profile and (profile_case_id is None or profile_args_json is not None or profile_args_file is not None):
+                raise ValueError("Generated DynamoDB profiling requires explicit --profile-case-id")
+        if generated_s3:
+            if (deploy_language != "none" or deploy_provider_smoke or deploy_http_smoke
+                    or provider_fixture is not None or http_fixture_path is not None):
+                raise ValueError("Generated S3 suites do not support deployment or original fixtures yet")
+            if mode == "translate" and not no_profile:
+                raise ValueError("Generated S3 translation requires --no-profile; profile the validated revision via reuse")
+            if mode == "reuse" and not no_profile and (profile_case_id is None
+                    or profile_args_json is not None or profile_args_file is not None):
+                raise ValueError("Generated S3 profiling requires explicit --profile-case-id from the published suite")
+        if missing_s3 or missing_dynamo:
+            try:
+                designer_stage = await generate_for_selected_source()
+                if designer_stage["status"] != "published":
+                    raise RuntimeError("TestDesigner: suite provider non approvata/pubblicata: " + designer_stage["status"])
+                repository = ReDatasetRepository(repository.root)
+                selected_source = repository.load_source(candidate_id)
+                dependency = ProviderDependencyResolver(repository).resolve(selected_source)
+                expected_detection = "generated_dynamodb" if missing_dynamo else "generated_s3_append" if generated_s3_append else "generated_s3_read_only"
+                if dependency.detection != expected_detection:
+                    raise RuntimeError("Published provider suite did not resolve to the matching provider runtime")
+            except Exception as design_error:
+                record_design_failure(design_error)
+                raise
         self.progress(dependency.announcement(task_id))
         if dependency.status == "unsupported":
             provider_name = dependency.provider or "multipli/ambigui"
@@ -434,8 +544,9 @@ class PipelineOrchestrator:
                 raise ValueError("La profilazione con Floci in questa fase richiede reuse")
             if not no_profile:
                 ProviderWorkload.check_profile_configuration(task_id, calibration_mode=calibration_mode,
-                    invocations=invocations, max_invocations=max_invocations, repetitions=repetitions)
-                if any(x is not None for x in (profile_args_json, profile_args_file, profile_case_id)):
+                    invocations=invocations, max_invocations=max_invocations, repetitions=repetitions,
+                    **({"generated_s3": True} if generated_s3 else {"generated_dynamo":True} if generated_dynamo else {}))
+                if not (generated_s3 or generated_dynamo) and any(x is not None for x in (profile_args_json, profile_args_file, profile_case_id)):
                     raise ValueError("Provider profiling: usare esclusivamente il caso originale generato")
                 if timeout_docker == -1:
                     raise ValueError("Provider profiling: timeout Docker finito obbligatorio")
@@ -463,8 +574,69 @@ class PipelineOrchestrator:
             raise ValueError("--mode reuse con --prepare-environment richiede --environment-model")
         if environment_model is not None and not prepare_environment:
             raise ValueError("--environment-model richiede --prepare-environment")
-        source, suite, entry, python_path = prepare_suite(
-            repository, candidate_id, provider_runtime=provider_runtime)
+        if (deploy_language != "none" and getattr(selected_source, "auxiliary_files", ())
+                and (selected_source.candidate.test_path.endswith("_generated_cases.json")
+                     or (generate_missing_tests and not selected_source.tests))):
+            raise ValueError("Deployment with generated local assets is not yet supported; validation and profiling are available")
+        try:
+            source, suite, entry, python_path = prepare_suite(
+                repository, candidate_id, provider_runtime=provider_runtime)
+        except UnsupportedTestFormat as exc:
+            # Fallback esclusivo: test realmente assenti. Non si mascherano
+            # oracoli non supportati, test invalidi o errori del repository.
+            if (not generate_missing_tests or provider_runtime is not None
+                    or http_fixture is not None or dependency.status != "none"
+                    or selected_source.tests or selected_source.candidate.test_path
+                    or exc.reason != "sebs_original_validator_not_available"):
+                raise
+            source_contract(selected_source)
+            try:
+                designer_stage = designed = await generate_for_selected_source()
+                prepared_designer_environment = designed.get("python_environment")
+                if designed["status"] != "published":
+                    raise RuntimeError("TestDesigner: suite non approvata/pubblicata: " + designed["status"])
+                # Il repository mantiene uno snapshot del CSV. Riaprirlo e
+                # passare di nuovo dall'estrattore normale, senza scorciatoie.
+                repository = ReDatasetRepository(repository.root)
+                source, suite, entry, python_path = prepare_suite(repository, candidate_id)
+                if (suite.comparator != SeBSCaseExtractor.GENERATED_COMPARATOR
+                        or suite.test_path != designed["test_path"]
+                        or suite.test_sha256 != designed["test_sha256"]
+                        or suite.source_sha256 != selected_source.candidate.source_sha256
+                        or len(suite.cases) != designed["accepted_cases"]):
+                    raise RuntimeError("Suite pubblicata non coerente con il report TestDesigner")
+            except Exception as design_error:
+                record_design_failure(design_error)
+                raise
+        else:
+            if (generate_missing_tests or generated_s3 or generated_dynamo) and designer_stage is None:
+                designer_stage = {"status": (
+                    "reused_generated_suite" if (suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR or generated_s3 or generated_dynamo)
+                    else "existing_tests_preserved"), "llm_calls": 0,
+                    "test_sha256": suite.test_sha256}
+        if generated_s3 or generated_dynamo:
+            if generated_dynamo:
+                if provider_runtime is None or suite.comparator!=provider_runtime.GENERATED_DYNAMO_COMPARATOR or not provider_runtime.generated_dynamo_published:
+                    raise RuntimeError("Generated DynamoDB suite missing matching audited provider runtime")
+            elif (provider_runtime is None
+                    or suite.comparator != (provider_runtime.GENERATED_S3_APPEND_COMPARATOR if generated_s3_append
+                                            else provider_runtime.GENERATED_S3_COMPARATOR)
+                    or not provider_runtime.generated_s3_published):
+                raise RuntimeError("Generated S3 suite missing matching audited provider runtime")
+            if designer_stage is not None and designer_stage["status"] == "published":
+                if (suite.test_path != designer_stage["test_path"]
+                        or suite.test_sha256 != designer_stage["test_sha256"]
+                        or suite.source_sha256 != designer_stage["source_sha256"]
+                        or len(suite.cases) != designer_stage["accepted_cases"]):
+                    raise RuntimeError("Published provider suite differs from TestDesigner report")
+        if getattr(suite, "comparator", None) == SeBSCaseExtractor.GENERATED_COMPARATOR:
+            from app.agents.EnvironmentPreparation import EnvironmentPreparation
+            if getattr(source, "auxiliary_files", ()) or EnvironmentPreparation.python_requires_environment(source.code, source.python_requirements_text):
+                if mode == "reuse" and not prepare_environment:
+                    raise ValueError("Generated suite with external dependencies or local assets: reuse requires --prepare-environment and --environment-model")
+                if not prepare_environment:
+                    prepare_environment = True
+                    self.progress("[TestDesigner] Prepared Python/Go environment enabled for external dependencies")
         if http_fixture is not None:
             http_fixture.verify_suite(suite)
             if not no_profile and profile_case_id != HttpFixtureWorkload.capture_case_id(http_fixture):
@@ -477,11 +649,7 @@ class PipelineOrchestrator:
         else:
             cases, input_metadata = None, None
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        run_id = timestamp + "_" + uuid.uuid4().hex[:8]
-        task_dir = root / task_id.replace("/", "-")
-        directory = task_dir / "orchestration" / run_id
-        directory.mkdir(parents=True, exist_ok=False)
+        directory.mkdir(parents=True, exist_ok=designer_stage is not None and designer_stage["status"] == "published")
         report_path = directory / "report.json"
         report: dict[str, Any] = {
             "schema_version": 1, "kind": "function_translation_validation_profiling_orchestration",
@@ -516,6 +684,10 @@ class PipelineOrchestrator:
                          {"status": "disabled"}),
             "created_utc": datetime.now(timezone.utc).isoformat(),
         }
+        if designer_stage is not None:
+            report["test_designer"] = designer_stage
+        if getattr(suite, "comparator", None) is not None:
+            report["validation"]["comparator"] = suite.comparator
         if http_fixture is not None:
             report["http_fixture"] = {"status": "pending", **http_fixture.validation_identity()}
         write_json_atomic(report_path, report)
@@ -559,6 +731,8 @@ class PipelineOrchestrator:
                     environment_model=environment_model,
                     environment_max_repairs=environment_max_repairs,
                     provider_runtime=provider_runtime,
+                    **({"prepared_python_environment": prepared_designer_environment}
+                       if prepared_designer_environment is not None else {}),
                     **({"http_fixture": http_fixture} if http_fixture is not None else {}),
                     )
                 if prepare_environment:
@@ -648,7 +822,7 @@ class PipelineOrchestrator:
                     "python": python_environment, "go": go_environment,
                     "model": environment_model, "max_repairs": environment_max_repairs}
             if mode == "reuse":
-                self.progress("Rivalidazione Python e Go su tutti i test originali")
+                self.progress("Rivalidazione Python e Go su tutti i test della suite" if generated_s3 or generated_dynamo else "Rivalidazione Python e Go su tutti i test originali")
                 if provider_runtime is not None:
                     report["translation"].update({
                         "original_report_sha256": sha256_file(saved_dir / "report.json"),
@@ -674,15 +848,19 @@ class PipelineOrchestrator:
                             provider_runtime.revalidate_reuse, source, suite, go_path, entry, provenance)
                     if not no_profile:
                         provider_workload = ProviderWorkload(runtime=provider_runtime, go_path=go_path,
-                            revalidation=checked, go_gomaxprocs=go_gomaxprocs)
+                            revalidation=checked, go_gomaxprocs=go_gomaxprocs,
+                            **({"case_id": profile_case_id} if generated_s3 or generated_dynamo else {}))
+                        if generated_s3 or generated_dynamo:
+                            provider_stack.enter_context(provider_workload.profile_audit())
                     report["provider"] = {"status": "validated", **local_provider,
                                           "automatic_detection": True, "profiling_supported": not no_profile,
-                                          "profiling_scope": "continuous_timer" if not no_profile else None,
+                                          "profiling_scope": (("audited_generated_dynamodb_timer" if generated_dynamo else "audited_excamera_fixed_write_timer" if getattr(provider_runtime,"generated_s3_excamera",False) else "audited_generated_s3_append_timer" if generated_s3_append else "audited_generated_s3_timer")
+                                                              if generated_s3 or generated_dynamo else "continuous_timer") if not no_profile else None,
                                           "original_validation": provenance["provider_validation"]}
                     report["environment"] = {
                         "status": "completed", "python": None, "go": local_go,
                         "python_reference": {
-                            "type": "sebs_original_provider_reference",
+                            "type": "sebs_generated_dynamodb_reference" if generated_dynamo else "sebs_generated_s3_reference" if generated_s3 else "sebs_original_provider_reference",
                             "source_sha256": suite.source_sha256, "test_sha256": suite.test_sha256,
                             "wrapper_sha256": local_provider["wrapper_sha256"],
                             "reference_image_id": local_provider["reference_image_id"],
@@ -719,10 +897,37 @@ class PipelineOrchestrator:
                     # worker provider originale e attestata dai report della
                     # traduzione, non tramite l'immagine Python ordinaria.
                     reference_provenance = (provenance.get("provider_validation") or {})
-                    if (suite.comparator != SeBSCaseExtractor.PROVIDER_COMPARATOR
+                    if generated_dynamo:
+                        local_provenance=provider_runtime.provenance()
+                        reference_attested=(suite.comparator==provider_runtime.GENERATED_DYNAMO_COMPARATOR
+                            and reference_provenance.get("contract")==DYNAMO_CONTRACT
+                            and reference_provenance.get("audit")==DYNAMO_AUDIT
+                            and all(reference_provenance.get(k) is True for k in
+                                    ("python_replay_verified","publication_enabled","state_reset_between_cases"))
+                            and all(reference_provenance.get(k)==local_provenance[k] for k in
+                                    ("test_sha256","cases_sha256","draft_sha256","audit_worker_sha256")))
+                    elif generated_s3:
+                        expected_comparator = (provider_runtime.GENERATED_S3_APPEND_COMPARATOR if generated_s3_append
+                                               else provider_runtime.GENERATED_S3_COMPARATOR)
+                        expected_contract = APPEND_CONTRACT if generated_s3_append else "aws-s3-read-only-v1"
+                        expected_audit = "isolated_http_append_audit_v1" if generated_s3_append else "isolated_http_read_audit_v1"
+                        local_provenance = provider_runtime.provenance()
+                        reference_attested = (suite.comparator == expected_comparator
+                            and reference_provenance.get("contract") == expected_contract
+                            and reference_provenance.get("test_sha256") == suite.test_sha256
+                            and reference_provenance.get("python_replay_verified") is True
+                            and reference_provenance.get("publication_enabled") is True
+                            and reference_provenance.get("state_reset_between_cases") is True
+                            and reference_provenance.get("audit") == expected_audit
+                            and (not generated_s3_append or all(
+                                reference_provenance.get(k) == local_provenance[k] for k in
+                                ("audit_worker_sha256", "read_audit_worker_sha256", "cases_sha256", "draft_sha256"))))
+                    else:
+                        reference_attested = (suite.comparator == SeBSCaseExtractor.PROVIDER_COMPARATOR
+                            and reference_provenance.get("state_reset_between_candidates") is True)
+                    if (not reference_attested
                             or reference_provenance.get("wrapper_sha256") != provider_runtime.wrapper_sha256
-                            or reference_provenance.get("reference_image_id") != provider_runtime.provenance().get("reference_image_id")
-                            or reference_provenance.get("state_reset_between_candidates") is not True):
+                            or reference_provenance.get("reference_image_id") != provider_runtime.provenance().get("reference_image_id")):
                         raise RuntimeError("Reference provider non attestata dal percorso originale")
                     sdk_environment = env_info["go"]
                     if (sdk_environment.get("type") != "provider_go_sdk"
@@ -736,7 +941,7 @@ class PipelineOrchestrator:
                     report["provider"] = {"status": "validated", **reference_provenance,
                                           "automatic_detection": True, "profiling_supported": False}
                     env_info["python_reference"] = {
-                        "type": "sebs_original_provider_reference", "source_sha256": suite.source_sha256,
+                        "type": "sebs_generated_dynamodb_reference" if generated_dynamo else "sebs_generated_s3_reference" if generated_s3 else "sebs_original_provider_reference", "source_sha256": suite.source_sha256,
                         "test_sha256": suite.test_sha256, "wrapper_sha256": provider_runtime.wrapper_sha256,
                         "reference_image_id": reference_provenance["reference_image_id"],
                     }
@@ -782,12 +987,17 @@ class PipelineOrchestrator:
                     min_invocations_warning=min_invocations_warning,
                     **({"provider_workload": provider_workload} if provider_workload is not None else {}),
                     **({"http_workload": http_workload} if http_workload is not None else {}),
+                    **({"local_assets": source.auxiliary_files} if getattr(suite, "comparator", None) == SeBSCaseExtractor.GENERATED_COMPARATOR
+                       and getattr(source, "auxiliary_files", ()) else {}),
                 )
                 if (measured.get("python_sha256") != suite.source_sha256 or
                         measured.get("go_sha256") != sha256_file(go_path) or
                         measured.get("input_sha256") != input_metadata["cases_sha256"] or
                         measured.get("entry_point") != entry):
                     raise RuntimeError("Il report di profilazione non corrisponde ai sorgenti/input validati")
+                if (getattr(suite, "comparator", None) == SeBSCaseExtractor.GENERATED_COMPARATOR
+                        and suite.auxiliary_sha256 is not None and measured.get("auxiliary_sha256") != suite.auxiliary_sha256):
+                    raise RuntimeError("Profilazione: asset locali diversi dalla suite validata")
                 measurement_path = directory / "profiling.json"
                 if provider_workload is not None or http_workload is not None:
                     # Preserve raw measurements even if removing owned infrastructure fails.

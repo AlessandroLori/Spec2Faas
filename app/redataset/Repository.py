@@ -2,7 +2,7 @@ import csv
 import hashlib
 from pathlib import Path, PurePosixPath
 
-from .Models import AuxiliaryFile, FunctionCandidate, FunctionSource, TestSource
+from .Models import AUXILIARY_DATA_SUFFIXES, AuxiliaryFile, FunctionCandidate, FunctionSource, TestSource
 
 
 class ReDatasetRepository:
@@ -123,27 +123,26 @@ class ReDatasetRepository:
         incorporare per errore dataset, modelli o collezioni multimediali intere.
         """
         if (candidate.source_id not in ("sebs-master", "sebs-feature-workflows")
-                or candidate.language != "python" or candidate.role != "benchmark_handler_source"):
+                or candidate.language != "python" or candidate.role not in ("benchmark_handler_source", "workflow_handler_source")):
             return ()
         original = PurePosixPath(candidate.source_path)
-        if original.is_absolute() or ".." in original.parts or original.name != "function.py":
+        if original.is_absolute() or ".." in original.parts or original.suffix != ".py" or original.parent.name != "python":
             return ()
         directory = (self.root / "sources" / candidate.source_id / Path(*original.parent.parts)).resolve()
         source_root = (self.root / "sources" / candidate.source_id).resolve()
         if not directory.is_relative_to(source_root) or not directory.is_dir():
             return ()
-        allowed = {".html", ".htm", ".txt", ".json", ".csv", ".yaml", ".yml", ".xml",
-                   ".svg", ".png", ".jpg", ".jpeg", ".gif", ".fasta"}
         files: list[AuxiliaryFile] = []
         size = 0
         for item in sorted(directory.rglob("*")):
             if (item.is_symlink() or not item.is_file() or item.name == "requirements.txt"
-                    or item.suffix.lower() not in allowed):
+                    or item.suffix.lower() not in AUXILIARY_DATA_SUFFIXES):
                 continue
             if not item.resolve().is_relative_to(directory):
                 continue
             relative = item.relative_to(directory)
-            if len(relative.parts) > 6 or len(files) >= 32 or item.stat().st_size > 2_000_000:
+            if (any(part.startswith(".") for part in relative.parts)
+                    or len(relative.parts) > 6 or len(files) >= 32 or item.stat().st_size > 2_000_000):
                 continue
             if size + item.stat().st_size > 3_000_000:
                 continue

@@ -9,12 +9,15 @@ import subprocess
 import tempfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from app.providers.ProviderGoSdk import ProviderGoSdk
 from app.providers.ProviderRuntimeProfile import ProviderRuntimeProfile, STANDARD
 from .ExecutionModels import CaseExecution, ExecutionResult, DYNAMIC_OUTPUT_BYTES
 from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
+from app.redataset.Models import auxiliary_files_sha256
+from .LocalAssets import stage_assets
 
 
 class DockerGoRunner:
@@ -35,7 +38,7 @@ class DockerGoRunner:
         max_output_bytes: int = 32 * 1024 * 1024,
         max_dynamic_output_bytes: int = DYNAMIC_OUTPUT_BYTES,
         go_modules_enabled: bool = False, go_cgo_enabled: bool = False,
-        provider_runtime=None, http_fixture=None,
+        provider_runtime=None, http_fixture=None, local_assets=(),
     ) -> None:
         if any(not math.isfinite(t) or t <= 0 for t in (
             compile_timeout_seconds, execution_timeout_seconds,
@@ -61,6 +64,9 @@ class DockerGoRunner:
             raise ValueError("Cloud runtime and standalone HTTP fixture are mutually exclusive")
         self.provider_runtime = provider_runtime
         self.http_fixture = http_fixture
+        self.local_assets = tuple(local_assets)
+        if self.local_assets and (provider_runtime is not None or http_fixture is not None):
+            raise ValueError("Local data assets and provider/HTTP fixture paths must be staged separately")
         profile = getattr(provider_runtime, "profile", STANDARD)
         self.profile = profile if isinstance(profile, ProviderRuntimeProfile) else STANDARD
         image = getattr(provider_runtime, "go_runtime_image", None)
@@ -93,6 +99,7 @@ class DockerGoRunner:
             "--cpus=1", "--user", f"{os.getuid()}:{os.getgid()}",
             "--mount", mount, "--workdir", "/work", "--interactive",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m" if writable
+            else f"/tmp:rw,nosuid,nodev,exec,size={profile.tmpfs_mib}m" if profile.name=="excamera-native-assets"
             else f"/tmp:rw,nosuid,nodev,size={profile.tmpfs_mib}m",
         ]
         if not writable:
@@ -244,8 +251,11 @@ class DockerGoRunner:
         harness = harness.replace(self._ENTRY_MARKER, entry_point)
         (directory / "function.go").write_text(code, encoding="utf-8")
         (directory / "harness.go").write_text(harness, encoding="utf-8")
+        stage_assets(directory, self.local_assets)
         if sdk is not None:
             (directory / ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")).write_bytes(sdk.helper.read_bytes())
+            if getattr(sdk,'extra_helper',None):
+                (directory / ("provider_s3_range.go" if sdk.service=="s3" else "provider_dynamodb_mutation.go")).write_bytes(sdk.extra_helper.read_bytes())
         auxiliary = getattr(self.provider_runtime, 'go_auxiliary_files', {})
         for name, data in (auxiliary.items() if isinstance(auxiliary, dict) else ()):
             if type(name) is not str or '\x00' in name:
@@ -273,7 +283,8 @@ class DockerGoRunner:
             writable=True, program=(
                 ["go", "-C", "/opt/spec2faas", "build", "-mod=vendor", "-trimpath",
                  "-o", f"/work/{binary}", "/work/function.go", "/work/harness.go",
-                 *(["/work/" + ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")] if sdk is not None else [])]
+                 *(["/work/" + ("provider_s3.go" if sdk.service == "s3" else "provider_dynamodb.go")] if sdk is not None else []),
+                 *(["/work/provider_s3_range.go" if sdk.service=="s3" else "/work/provider_dynamodb_mutation.go"] if sdk is not None and getattr(sdk,"extra_helper",None) else [])]
                 if self.go_modules_enabled else
                 ["go", "build", "-trimpath", "-o", f"/work/{binary}",
                  "function.go", "harness.go"]),
@@ -305,6 +316,15 @@ class DockerGoRunner:
         if not suite.cases or len({c.case_id for c in suite.cases}) != len(suite.cases):
             raise ValueError("La suite è vuota o contiene ID duplicati")
 
+        generated_dynamo = suite.comparator == "sebs_generated_dynamodb"
+        generated_s3 = suite.comparator in ("sebs_generated_s3_read_only", "sebs_generated_s3_append")
+        if (generated_s3 or generated_dynamo) and (
+                self.provider_runtime is None or suite != getattr(self.provider_runtime,"suite",None)):
+            raise ValueError("Generated S3 suite requires its matching provider runtime")
+        if suite.comparator == "sebs_generated_explicit_json":
+            digest = auxiliary_files_sha256(self.local_assets) if self.local_assets else None
+            if digest != suite.auxiliary_sha256:
+                raise ValueError("Generated Go suite local data assets identity mismatch")
         if self.http_fixture is not None:
             self.http_fixture.verify_suite(suite)
         code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -355,6 +375,65 @@ class DockerGoRunner:
             if not (directory / "function_runner").is_file():
                 return outcome("sandbox_error", compile_seconds=compile_seconds,
                                error_message="Il binario non è stato prodotto")
+
+            if generated_s3 or generated_dynamo:
+                if self.provider_runtime is None:
+                    raise ValueError("Generated S3 suite requires its provider runtime")
+                # Compile once. Only the reviewed returned-identifier contract
+                # needs a second fresh process and independent seed per case.
+                cases = []
+                elapsed = 0.0
+                repeat = 2 if (getattr(self.provider_runtime,"generated_s3_output_contract",None)
+                               or getattr(self.provider_runtime,"generated_dynamo_output_contract",None)) else 1
+                for case in suite.cases:
+                    observations = []
+                    for _ in range(repeat):
+                        # Each fresh harness starts its request index at zero.
+                        payload = (json.dumps({"index":0,"args":case.args},ensure_ascii=False,allow_nan=False)+"\n").encode()
+                        scoped = (self.provider_runtime.generated_dynamo_case if generated_dynamo
+                                  else self.provider_runtime.generated_s3_case)
+                        with scoped(case) as finish:
+                            name = "redataset-run-" + uuid.uuid4().hex
+                            command = self._container_command(name=name,directory=directory,image=self.runtime_image,
+                                writable=False,program=["/work/function_runner"])
+                            started = time.perf_counter()
+                            status, exit_code, stdout, stderr = self._call_container(command,name=name,
+                                timeout=self.execution_timeout_seconds,payload=payload)
+                            elapsed += time.perf_counter()-started
+                            evidence = finish()
+                        if status != "ok" or exit_code != 0:
+                            mapping = {"timeout":"execution_timeout","output_limit":"protocol_error"}
+                            if status == "ok" and exit_code == 125:
+                                return outcome("sandbox_error",cases=tuple(cases),compile_seconds=compile_seconds,
+                                    execution_seconds=elapsed,error_message=stderr.decode("utf-8","replace")[:600])
+                            if status not in ("ok","timeout","output_limit"):
+                                return outcome(mapping.get(status,status),cases=tuple(cases),compile_seconds=compile_seconds,
+                                    execution_seconds=elapsed,error_message=stderr.decode("utf-8","replace")[:600])
+                            observations.append(CaseExecution(case.case_id,"error",error_message=(
+                                mapping.get(status,status) if status != "ok" else f"Exit code {exit_code}: "+stderr.decode("utf-8","replace")[:600]),
+                                provider_evidence=evidence))
+                            continue
+                        try:
+                            rows = [json.loads(line) for line in stdout.decode("utf-8").splitlines()]
+                            if len(rows) != 1:
+                                raise ValueError("Expected one Go output record")
+                            row = rows[0]
+                            if (not isinstance(row,dict) or type(row.get("index")) is not int or row["index"] != 0
+                                    or "value" not in row or not isinstance(row.get("error",""),str)):
+                                raise ValueError("Invalid Go case output record")
+                        except (UnicodeError,ValueError,RecursionError) as exc:
+                            observations.append(CaseExecution(case.case_id,"error",error_message=str(exc)[:400],provider_evidence=evidence))
+                            continue
+                        observations.append(CaseExecution(case.case_id,"error" if row.get("error") else "returned",
+                            value=row["value"],error_message=row.get("error") or None,provider_evidence=evidence))
+                    first = observations[0]
+                    if repeat == 2:
+                        second = observations[1]
+                        first = replace(first,provider_evidence={**(first.provider_evidence or {}),
+                            "independent_replay":{"status":second.status,"value":second.value,
+                                "error_message":second.error_message,"provider_evidence":second.provider_evidence}})
+                    cases.append(first)
+                return outcome("completed",cases=tuple(cases),compile_seconds=compile_seconds,execution_seconds=elapsed)
 
             # Ogni nuova proposta del Debugger deve vedere identico stato S3,
             # non quello lasciato da Python o dal precedente candidato Go.

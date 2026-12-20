@@ -180,6 +180,8 @@ class Translator(Executor):
             "</python_source>"
             + ("\n<provider_contract>\n" + request.provider_context + "\n</provider_contract>"
                if request.provider_context else "")
+            + ("\n<local_data_assets>\n" + request.local_asset_context + "\n</local_data_assets>"
+               if request.local_asset_context else "")
         )
 
     def build_system_prompt(self, provider_context: str | None = None) -> str:

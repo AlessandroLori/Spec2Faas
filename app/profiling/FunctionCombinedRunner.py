@@ -10,6 +10,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+from app.redataset.Models import auxiliary_files_sha256
 
 from app.profiling.ProfilingWorkload import StandaloneWorkload, ProviderWorkload, HttpFixtureWorkload
 from app.profiling.EnergyProfiler import RaplMeter, ScaphandreSampler, median_or_none, two_point
@@ -226,7 +227,9 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                 if points and initial_storage != points[0]["resource_guard"]["storage_initial"]:
                     raise RuntimeError("Provider initial storage differs between E1 and EN")
                 initial = guard()
-                http_before = workload.begin_response_audit() if isinstance(workload, HttpFixtureWorkload) else None
+                audit_kind = ("http_response_audit" if isinstance(workload, HttpFixtureWorkload)
+                              else workload.audit_role if isinstance(workload,ProviderWorkload) else None)
+                audit_before = workload.begin_response_audit() if audit_kind else None
                 before = self.rapl.idle_power()
                 guard()
                 point = self._measure_combined_long(language, name, directory, workload.cases,
@@ -240,9 +243,11 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                 point["rapl_package_incremental_estimate_j"] = self._net(
                     point["rapl_package_gross_j"], point["elapsed_seconds"], idle)
                 final = guard()
-                if http_before is not None:
-                    point["http_response_audit"] = workload.end_response_audit(http_before, point["invocations"])
+                if audit_kind:
+                    point[audit_kind] = workload.end_response_audit(audit_before, point["invocations"])
                 final_storage = workload.storage_inventory()
+                if audit_kind == "s3_read_audit" and final_storage != initial_storage:
+                    raise RuntimeError("Generated S3 state changed during measurement")
                 point["resource_guard"] = {"initial": initial, "final": final,
                     "storage_initial": initial_storage, "storage_final": final_storage,
                     **({"application_tmp_proof": config.scratch_storage}
@@ -302,8 +307,15 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
             min_invocations_warning: int = 30,
             validation_suite=None, validation_case_id: str | None = None,
             provider_workload: ProviderWorkload | None = None,
-            http_workload: HttpFixtureWorkload | None = None) -> dict:
+            http_workload: HttpFixtureWorkload | None = None, local_assets=()) -> dict:
         """Calibra N una volta, quindi misura entrambi i linguaggi su una finestra comune."""
+        local_assets = tuple(local_assets)
+        local_digest = auxiliary_files_sha256(local_assets) if local_assets else None
+        if local_assets and (provider_workload is not None or http_workload is not None):
+            raise ValueError("Local data assets cannot be mixed with provider profiling")
+        if (validation_suite is not None and getattr(validation_suite, "comparator", None) == "sebs_generated_explicit_json"
+                and validation_suite.auxiliary_sha256 != local_digest):
+            raise ValueError("Profiling local asset digest mismatch")
         if not self._entry.fullmatch(entry) or entry == "main":
             raise ValueError("Entry point invalido")
         if not isinstance(cases, list) or not cases or any(not isinstance(c, list) for c in cases):
@@ -362,7 +374,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                 folder.mkdir()
             workload = shared_workload or StandaloneWorkload(python_code=py_code, go_code=go_code, go_harness=harness,
                 entry=entry, python_image=self.python_image, go_image=self.go_image,
-                go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go)
+                go_gomaxprocs=self.go_gomaxprocs, compiler=self._compile_go, local_assets=local_assets)
             workload.stage(folders, python_harness=self._python_harness)
             containers = {}
             try:
@@ -377,6 +389,11 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     environment["images"] = list(workload.provenance()["images"].values()) + [workload.provenance()["build_image"]]
                     environment["docker_limits"] = {"cpus": 1, "memory_bytes": workload.memory_limit_bytes}
                     environment["auxiliary_limits"] = {role: r.limits for role, (_, _, r) in auxiliary.items()}
+                    if provider_workload is not None and getattr(provider_workload,"audit_role",None):
+                        role=provider_workload.audit_role
+                        limits = environment["auxiliary_limits"][role]
+                        if (limits.get("cpu_quota_cores") != 1 or limits.get("memory_limit_bytes") != 128 * 1024**2):
+                            raise RuntimeError("Provider audit proxy cgroup limits mismatch")
                     if http_workload is not None:
                         limits = environment["auxiliary_limits"]["http_fixture"]
                         expected = http_workload.fixture.resource_limits
@@ -598,14 +615,22 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                             valid = detail["scaphandre_attributed_j_per_invocation_resolved_repetitions"]
                             if valid != repetitions:
                                 quality_warnings.append(f"Scaphandre {language}/{role}: {valid}/{repetitions} valid repetitions")
-                if http_workload is not None:
+                audit_role = ("http_fixture" if http_workload is not None else
+                              getattr(provider_workload,"audit_role",None) if provider_workload is not None else None)
+                if audit_role == "s3_append_audit":
+                    quality_warnings.append("Append profiling starts each point from the same seed; output state grows with completed invocations. "
+                                            "Python and Go may leave different physical state sizes in Timer mode. "
+                                            "Results describe a continuous append workload, not isolated equal-state invocations.")
+                if audit_role=="dynamodb_audit" and provider_workload.dynamo_profile.random:
+                    quality_warnings.append("DynamoDB UUID profiling starts from the same seed but each completed invocation inserts a fresh row; physical table sizes may differ between languages.")
+                if audit_role is not None:
                     for language, rows in records.items():
                         for row in rows:
-                            proxy = row["many"]["auxiliary"]["http_fixture"]["utilization"]
+                            proxy = row["many"]["auxiliary"][audit_role]["utilization"]
                             quota = proxy.get("cpu_utilization_of_quota_percent")
                             throttled = proxy.get("cpu_throttled_seconds")
                             if (quota is not None and quota >= 90) or (throttled is not None and throttled > 0):
-                                quality_warnings.append(f"HTTP proxy {language} replica {row['repetition']}: CPU quota pressure; inspect throttling and throughput")
+                                quality_warnings.append(f"{audit_role} proxy {language} replica {row['repetition']}: CPU quota pressure; inspect throttling and throughput")
                 gains = {}
                 for key in energy_keys + resource_keys:
                     if key in ("cpu_utilization_of_quota_percent", "cpu_throttled_seconds"):
@@ -667,6 +692,7 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                     },
                     "entry_point": entry,
                     "python_sha256": hashlib.sha256(py_code.encode()).hexdigest(),
+                    **({"auxiliary_sha256": local_digest} if local_assets else {}),
                     "go_sha256": hashlib.sha256(go_code.encode()).hexdigest(),
                     "input_sha256": hashlib.sha256(json.dumps(cases, sort_keys=True).encode()).hexdigest(),
                     "input_cases": len(cases),
@@ -722,6 +748,12 @@ class FunctionCombinedRunner(FunctionUtilizationRunner):
                            "Le stime Scaphandre dei servizi persistenti sono lorde, non depurate dall'idle.",
                            "La rete e lo storage sono emulati localmente; non equivalgono alle latenze AWS reali."]
                           if provider_workload is not None else []),
+                        *(["Generated S3: Python and Go access the same isolated read-only HTTP proxy. Its transport, CPU and latency overhead are part of the measured path; do not compare directly with unaudited direct-Floci profiling.",
+                           "Read operation counts are checked in aggregate per E1/EN, with state hashes before and after. Repeated outputs are not individually compared during timing. SDK-specific HEAD counts are recorded separately."] 
+                          if provider_workload is not None and getattr(provider_workload,"generated_s3",False) else []),
+                        *(["Generated DynamoDB uses the same isolated ordered-audit HTTP proxy for both languages. Its resource and latency overhead is measured separately; direct Floci measurements are not comparable.",
+                           "Each point starts with the same seed. Two preflight outputs, the exact successful request sequence, and final table contents are verified; outputs during timing are not individually compared."]
+                          if provider_workload is not None and getattr(provider_workload,"generated_dynamo",False) else []),
                         *(["HTTPS requests are served by a local non-forwarding fixture, not the public API.",
                            "RAPL includes the proxy and host; Scaphandre estimates for function and proxy are separate and must not be added to RAPL.",
                            "The proxy stays active across E1/EN, with no mutable storage to reset. Each application point uses a fresh container.",

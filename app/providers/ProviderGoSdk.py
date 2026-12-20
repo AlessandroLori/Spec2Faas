@@ -28,7 +28,7 @@ class ProviderGoSdk:
     ATTRIBUTEVALUE_MODULE = "github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
     ATTRIBUTEVALUE_VERSION = "v1.21.7"
 
-    def __init__(self, *, docker: str = "docker", service: str = "s3"):
+    def __init__(self, *, docker: str = "docker", service: str = "s3", generated_dynamodb=False, generated_s3_range=False):
         self.docker = docker
         if service not in ("s3", "dynamodb"):
             raise ValueError("Unsupported Go SDK service")
@@ -36,7 +36,12 @@ class ProviderGoSdk:
         self.sdk_module = (self.S3_MODULE + "@" + self.S3_VERSION if service == "s3" else
                            self.DYNAMODB_MODULE + "@" + self.DYNAMODB_VERSION)
         self.helper = Path(__file__).with_name("go") / ("ProviderS3Support.go" if service == "s3" else "ProviderDynamoDBSupport.go")
-        self.helper_sha256 = hashlib.sha256(self.helper.read_bytes()).hexdigest()
+        if generated_dynamodb and service!="dynamodb": raise ValueError("CRUD helper requires DynamoDB")
+        if generated_s3_range and service!="s3": raise ValueError("Range helper requires S3")
+        self.extra_helper = (self.helper.with_name("ProviderDynamoDBMutation.go") if generated_dynamodb else
+                             self.helper.with_name("ProviderS3Range.go") if generated_s3_range else None)
+        self.helper_sha256 = hashlib.sha256(self.helper.read_bytes() +
+            (b"\0"+self.extra_helper.read_bytes() if self.extra_helper else b"")).hexdigest()
         base = self.BUILD_IMAGE if service == "s3" else "spec2faas-go-sdk-aws-dynamodb:go125-dynamodb-" + self.DYNAMODB_VERSION + "-av-" + self.ATTRIBUTEVALUE_VERSION
         self.image = base + "-" + self.helper_sha256[:12]
         self.image_id: str | None = None
@@ -72,6 +77,8 @@ class ProviderGoSdk:
         byte-identical. Callers must record the returned source hashes and
         compile these two files instead of the original helper, offline.
         """
+        if self.extra_helper is not None:
+            raise ProviderGoSdkError('Generated DynamoDB SDK is validation-only; deployment not supported' if self.service=='dynamodb' else 'Generated S3 range SDK is validation-only; deployment not supported')
         original = self.helper.read_bytes()
         if hashlib.sha256(original).hexdigest() != self._DEPLOYMENT_BASES[self.service]:
             raise ProviderGoSdkError('Unreviewed helper version for deployment')
@@ -124,10 +131,12 @@ class ProviderGoSdk:
         with tempfile.TemporaryDirectory(prefix="spec2faas_go_sdk_") as tmp:
             folder = Path(tmp)
             shutil.copyfile(self.helper, folder / self.helper.name)
+            if self.extra_helper:
+                shutil.copyfile(self.extra_helper,folder/self.extra_helper.name)
             dockerfile = (
                 "FROM golang:1.25-alpine\n"
                 "WORKDIR /opt/spec2faas\n"
-                f"COPY {self.helper.name} ./\n"
+                f"COPY {self.helper.name} " + (self.extra_helper.name+" " if self.extra_helper else "") + "./\n"
                 "RUN go mod init spec2faas.local/workload "
                 f"&& go get {self.sdk_module} "
                 + (f"{self.ATTRIBUTEVALUE_MODULE}@{self.ATTRIBUTEVALUE_VERSION} " if self.service == "dynamodb" else "")
@@ -147,8 +156,52 @@ class ProviderGoSdk:
         self.image_id = image_id
         return image_id
 
-    def prompt_context(self, *, original_wrapper: str, asset_workload: bool = False, output_object: bool = True) -> str:
+    def prompt_context(self, *, original_wrapper: str, asset_workload: bool = False, output_object: bool = True, read_only: bool = False, append_only: bool = False) -> str:
         """Extra contract for provider candidates only; no baseline prompt changes."""
+        if append_only:
+            if self.service != "s3" or read_only:
+                raise ValueError("Append-only generated fixture contract is S3 only")
+            return (
+                "AWS/S3 PROVIDER CONTRACT (generated append-only fixtures):\n"
+                "The existing same-package Go helpers perform real calls using the official AWS SDK and isolated Floci.\n"
+                "  providerS3GetBytes(bucket, key string) ([]byte, error) -- download_stream\n"
+                "  providerS3ListKeys(bucket, prefix string) ([]string, error) -- list full keys\n"
+                "  providerS3GetFile(bucket, key, localPath string) error -- download to local file\n"
+                "  providerS3UploadFile(bucket, key, localPath string) (string, error) -- randomized stored key\n"
+                "  providerS3UniqueKey(key string) (string, error) -- generates a randomized key ONLY\n"
+                "  providerS3PutBytes(bucket, key string, data []byte) error -- writes the actual bytes at that exact key\n"
+                "For directory downloads, list full keys then download the corresponding files, preserving the original layout. "
+                "For upload use providerS3UploadFile with the actual computed file. "
+                "The Python wrapper's upload_stream inserts an independent random eight-lowercase-hex suffix "
+                "before the extension, then writes bytes at the resulting key. Use the existing helpers or "
+                "implement exact naming semantics when needed (Python splitext may differ from Go path.Ext "
+                "for leading-dot filenames). Do not use the literal logical key for the upload. "
+                "Read the actual inputs, implement the original application logic and upload every computed "
+                "object. Check every error; no hardcoded results or skipped reads/writes. All reads precede "
+                "writes. Never overwrite an original object or create/delete buckets. The runtime compares "
+                "returned JSON and observed reads and new objects (logical keys, multiplicity and actual byte contents). "
+                "Return exactly the original result, not a random key unless the source returns one. "
+                "No func main(), helper redeclarations, mocks or external module imports.\n"
+                "<python_storage_wrapper>\n" + original_wrapper + "\n</python_storage_wrapper>\n"
+            )
+        if read_only:
+            if self.service != "s3":
+                raise ValueError("Read-only generated fixture contract is S3 only")
+            return (
+                "AWS/S3 PROVIDER CONTRACT (generated read-only fixtures):\n"
+                "Use the existing same-package Go SDK helpers to perform the actual S3 reads.\n"
+                "  providerS3GetBytes(bucket, key string) ([]byte, error) -- download_stream\n"
+                "  providerS3GetFile(bucket, key, localPath string) error -- download to local file\n"
+                "  providerS3ListKeys(bucket, prefix string) ([]string, error) -- list full keys\n"
+                "For directory downloads, list full keys then download files preserving the original layout. "
+                "Read the actual bucket, object key or prefix specified by the source and its input. "
+                "Check every error; do not skip reads even if the Python return value is constant. "
+                "Do not write S3 objects or invent results. The runtime verifies both the returned "
+                "JSON value and the observed S3 operations on independently seeded fixtures. "
+                "Use the original function signature and return shape (not necessarily an object). "
+                "No func main(), helper redeclarations, mocks or external module imports.\n"
+                "<python_storage_wrapper>\n" + original_wrapper + "\n</python_storage_wrapper>\n"
+            )
         if self.service == "dynamodb":
             return (
                 "AWS/DYNAMODB PROVIDER CONTRACT (this task only):\n"
@@ -156,7 +209,12 @@ class ProviderGoSdk:
                 "  providerDynamoInsert(table, pkName, pkValue, skName, skValue string, data map[string]interface{}) error\n"
                 "  providerDynamoGet(table, pkName, pkValue, skName, skValue string) (map[string]interface{}, error)\n"
                 "  providerDynamoQuery(table, pkName, pkValue string) ([]map[string]interface{}, error)\n"
-                "Use original logical table names; helpers resolve the isolated physical names. "
+                + ("  providerDynamoUpdate(table, pkName, pkValue, skName, skValue string, data map[string]interface{}) error -- SET attributes\n"
+                   "  providerDynamoDelete(table, pkName, pkValue, skName, skValue string) error\n"
+                   "The generated-suite runtime checks ordered actual SDK operations, logical keys, "
+                   "write/update data and final table contents, as well as output. Preserve operations.\n"
+                   if self.extra_helper else "")
+                + "Use original logical table names; helpers resolve the isolated physical names. "
                 "Get returns the complete item including keys; numeric attributes decode as float64. "
                 "Check every error. Implement all application logic, routing, aggregation and JSON output in Go. "
                 "Do not hardcode expected records or bypass the actual database. "

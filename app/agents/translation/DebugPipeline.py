@@ -15,6 +15,7 @@ from app.validation.OutputComparator import ComparisonResult
 from app.validation.HumanevalCases import HumanEvalCaseExtractor
 from app.validation.SeBSCases import SeBSCaseExtractor
 from app.validation.ReFaaSCases import ReFaaSCaseExtractor
+from app.validation.LocalAssets import asset_context
 
 from .DebugMessages import DebugRequest, DebugResult
 from .Debugger import TranslationDebugger
@@ -383,6 +384,8 @@ class DebugPipeline:
                 checkpoint_passed_case_ids=(checkpoint_ids if checkpoint_ids is not None else None),
                 provider_context=(self.pipeline.provider_runtime.go_prompt_context()
                                   if self.pipeline.provider_runtime is not None else None),
+                local_asset_context=(asset_context(getattr(source, "auxiliary_files", ()))
+                                     if suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR else None),
             )
             if self.on_attempt_start is not None:
                 self.on_attempt_start(attempt)
@@ -699,6 +702,8 @@ class DebugPipeline:
                 failed_case_id=failed_case_id,
                 provider_context=(self.pipeline.provider_runtime.go_prompt_context()
                                   if self.pipeline.provider_runtime is not None else None),
+                local_asset_context=(asset_context(getattr(source, "auxiliary_files", ()))
+                                     if suite.comparator == SeBSCaseExtractor.GENERATED_COMPARATOR else None),
             )
             if self.on_attempt_start is not None:
                 self.on_attempt_start(attempt)

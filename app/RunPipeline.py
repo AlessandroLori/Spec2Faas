@@ -14,6 +14,7 @@ from app.agents.translation.PromptProfiles import (
     TRANSLATOR_CHOICES, DEBUGGER_CHOICES, FEEDBACK_CHOICES, profile_help,
 )
 from app.orchestration.PipelineOrchestrator import PipelineOrchestrator
+from app.RunTestDesigner import DEFAULT_PYTHON_IMAGE
 
 
 def environment_repairs_argument(value: str) -> int:
@@ -76,6 +77,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
                              help="Richiede thinking attivo per Translator e Debugger (solo translate)")
     think_group.add_argument("--ollama-no-think", action="store_true",
                              help="Disattiva thinking per Translator e Debugger (solo translate)")
+    parser.add_argument("--generate-missing-tests", action="store_true",
+                        help="Solo translate: genera test se assenti e supportati dal TestDesigner")
+    parser.add_argument("--designer-model", help="Default: stesso modello del Translator")
+    parser.add_argument("--min-line-coverage", type=float, default=80.0,
+                        help="Soglia di pubblicazione delle nuove suite TestDesigner")
+    parser.add_argument("--designer-attempts", type=int, choices=range(31), default=5,
+                        help="Correzioni TestDesigner dopo la prima generazione (default 5)")
+    parser.add_argument("--designer-num-predict", type=int, default=None)
+    parser.add_argument("--designer-timeout-docker", type=float, default=30.0,
+                        help="Timeout finito per ciascuna esecuzione reference TestDesigner")
+    parser.add_argument("--designer-python-image", default=DEFAULT_PYTHON_IMAGE)
     parser.add_argument("--provider-fixture", type=Path, default=None,
                         help="Copia locale verificabile di una risorsa HTTPS per test provider rilevato automaticamente (opzionale)")
     parser.add_argument("--http-fixture", type=Path, default=None,
@@ -151,6 +163,11 @@ def main(argv: list[str] | None = None) -> int:
             prompt_feedback=cfg.prompt_feedback,
             debugger_num_predict=cfg.debugger_num_predict,
             ollama_num_ctx=cfg.ollama_num_ctx,
+            generate_missing_tests=cfg.generate_missing_tests, designer_model=cfg.designer_model,
+            min_line_coverage=cfg.min_line_coverage, designer_attempts=cfg.designer_attempts,
+            designer_num_predict=cfg.designer_num_predict,
+            designer_timeout_docker=cfg.designer_timeout_docker,
+            designer_python_image=cfg.designer_python_image,
             no_profile=cfg.no_profile,
             provider_fixture=cfg.provider_fixture,
             **({"http_fixture_path": cfg.http_fixture} if cfg.http_fixture is not None else {}),

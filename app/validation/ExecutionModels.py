@@ -39,6 +39,7 @@ class CaseExecution:
     # The shared file stays alive while any CaseExecution references it.
     raw_output: tuple[_OutputSpool, int, int] | None = field(default=None, repr=False)
     output_type: str | None = None
+    provider_evidence: dict | None = field(default=None, repr=False)
 
     def read_record(self, limit: int | None = None) -> bytes:
         if self.raw_output is None:
