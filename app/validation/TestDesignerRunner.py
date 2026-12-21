@@ -67,6 +67,11 @@ def describe_json_error(exc, *, structural_feedback=False):
 def _rejection_summary(rejection):
     """Keep the cause visible even when the candidate contains large fixture data."""
     parts = ['Error: ' + str(rejection['error'])[:700]]
+    location = rejection.get('source_error_location')
+    if location:
+        label = ('Exception in original Python source' if location['exception_origin_in_source']
+                 else 'Last original Python call site (exception propagated from elsewhere)')
+        parts.append(f"{label}, line {location['line']}: {location['statement'][:300]}")
     if rejection.get('s3_failed_requests'):
         parts.append('Observed failed S3 requests: ' + encode(rejection['s3_failed_requests'])[:900])
     if 'args' in rejection:
@@ -360,10 +365,12 @@ async def generate_suite(source, designer, reference, run_dir, *, model, minimum
             if first['status'] != 'returned':
                 if first['status'] != 'rejected': raise RuntimeError('Invalid reference status')
                 rejected.append({**case_input, 'error': first['error'],
+                                 **({'source_error_location': first['source_error_location']} if first.get('source_error_location') else {}),
                                  **({'s3_failed_requests': first['s3_failed_requests']} if s3_inputs and first.get('s3_failed_requests') else {})}); continue
             second = await asyncio.to_thread(reference.execute, *execute_args)
             if second['status'] != 'returned' or encode(first['expected']) != encode(second['expected']):
-                rejected.append({**case_input, 'error': 'Independent reference invocations disagree' if not provider_inputs or second['status'] == 'returned' else 'Second independent invocation rejected: ' + second['error'],
+                rejected.append({**case_input, 'error': 'Second independent invocation rejected: ' + second['error'] if second['status'] == 'rejected' else 'Independent reference invocations disagree',
+                                 **({'source_error_location': second['source_error_location']} if second.get('source_error_location') else {}),
                                  **({'s3_failed_requests': second['s3_failed_requests']} if s3_inputs and second.get('s3_failed_requests') else {})}); continue
             # Use only repeatable executed paths; do not let failed cases inflate coverage.
             if any(first[k] != second[k] for k in ('executed_lines','missing_lines','executed_branches','missing_branches')):

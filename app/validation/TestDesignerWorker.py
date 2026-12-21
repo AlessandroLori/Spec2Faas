@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import json
+import linecache
 import math
 from pathlib import Path
 import sys
@@ -55,6 +56,24 @@ def s3_audit():
     return records
 
 
+def _source_error_location(exc, path):
+    """Report only the deepest frame in the original source, not library internals."""
+    tb = exc.__traceback__
+    original = None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == str(path):
+            original = tb
+        tb = tb.tb_next
+    if original is None:
+        return {}
+    line = original.tb_lineno
+    return {"source_error_location": {
+        "line": line,
+        "statement": linecache.getline(str(path), line).rstrip("\r\n")[:300],
+        "exception_origin_in_source": original.tb_next is None,
+    }}
+
+
 def run(source_path, entry, args, *, provider_s3=False, provider_dynamodb=False, measure_coverage=True):
     path = Path(source_path).resolve()
     cov = None
@@ -88,6 +107,7 @@ def run(source_path, entry, args, *, provider_s3=False, provider_dynamodb=False,
                     raise ValueError("Result exceeds output budget")
             except Exception as exc:
                 return {"status": "rejected", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        **_source_error_location(exc, path),
                         **({"s3_audit": reads} if provider_s3 else {})}
         finally:
             if cov is not None:
