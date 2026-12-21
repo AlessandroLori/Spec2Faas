@@ -87,7 +87,8 @@ def run(source_path, entry, args, *, provider_s3=False, provider_dynamodb=False,
                 if len(encoded.encode()) > MAX_OUTPUT_BYTES:
                     raise ValueError("Result exceeds output budget")
             except Exception as exc:
-                return {"status": "rejected", "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+                return {"status": "rejected", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        **({"s3_audit": reads} if provider_s3 else {})}
         finally:
             if cov is not None:
                 cov.stop()

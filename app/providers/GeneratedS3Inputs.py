@@ -631,6 +631,17 @@ class GeneratedS3Reference:
         if not self.append_only and final != expected:
             return {'status': 'rejected', 'error': 'S3 state changed; read-only contract violated'}
         if result['status'] != 'returned':
+            records = result.pop('s3_audit', [])
+            if self.output_contract in EXCAMERA_CONTRACTS or self.model_repository is not None:
+                records = external_audit
+            # Observations only: do not infer missing keys or alter a rejected fixture.
+            failed = [r for r in records if isinstance(r, dict)
+                      and type(r.get('status')) is int and r['status'] >= 400]
+            if failed:
+                result['s3_failed_requests'] = [
+                    {k: (v[:240] if isinstance(v, str) else v)
+                     for k, v in r.items() if k in ('operation', 'status', 'Bucket', 'Key', 'Prefix', 'Range')}
+                    for r in failed[-4:]]
             return result
         audit = result.pop('s3_audit', None)
         if self.output_contract in EXCAMERA_CONTRACTS:

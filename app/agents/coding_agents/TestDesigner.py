@@ -249,7 +249,26 @@ First of all, generate VALID inputs.
 
 class S3TestDesigner(TestDesigner):
     """Input and data-only environment fixtures; same independent MAF requests."""
-    INPUT_PROMPT_VERSION = "translation-inputs-s3-read-only-v4"
+    INPUT_PROMPT_VERSION = "translation-inputs-s3-read-only-v5"
+    FIXTURE_COHERENCE_INSTRUCTIONS = """
+<FIXTURE COHERENCE>
+- Trace each storage call through the source and its wrapper before choosing inputs.
+  Distinguish the actual bucket from a key prefix; a field named bucket can be a prefix.
+  Seed the EXACT computed key, including every concatenated prefix. For example, if
+  the key is event["prefix"] + "/" + event["name"], prefix="incoming" and
+  name="item.txt" require the object key "incoming/item.txt" in the actual bucket.
+  Keep destination buckets present (empty if appropriate) when required by the contract.
+- If an argument is used as a local filename, supply a basename, not an S3 key/path.
+  Follow the actual parsers: fields, delimiters, indices, shape and value constraints.
+  For byte-range reads, follow the wrapper's offset convention and keep the requested
+  bytes within the actual encoded file length.
+- Prefer supported structured fixture recipes over manually encoded binary data when
+  available. Use exactly one supported content representation per object. Respect
+  the specific fixture contract above, including assets and derived inputs.
+- On correction, compare the diagnosed bucket/key/range and filename against the
+  source expressions and the fixture inventory. Fix their relationship, not just names.
+</FIXTURE COHERENCE>
+"""
     INPUT_SYSTEM_PROMPT = """Generate valid test INPUTS for the supplied original Python function.
 The harness runs it with real S3 data in isolated Floci and measures outputs and coverage.
 
@@ -357,11 +376,11 @@ The harness runs it with real S3 data in isolated Floci and measures outputs and
 The example is for a hypothetical function accepting an event with bucket and key.
 It illustrates the JSON structure only. Derive the actual args, fixture and contents
 from the supplied function, not the example. Follow the same format in every correction.
-"""
+""" + FIXTURE_COHERENCE_INSTRUCTIONS
 
 
     # Same input schema and MAF workflow, separate write-contract prompt.
-    APPEND_PROMPT_VERSION = "translation-inputs-s3-append-v3"
+    APPEND_PROMPT_VERSION = "translation-inputs-s3-append-v4"
     APPEND_SYSTEM_PROMPT = INPUT_SYSTEM_PROMPT.replace(
         "Each case must exercise at least one successful S3 download or listing.",
         "Each case must exercise at least one successful S3 download or listing of initial data.\n"
@@ -371,7 +390,7 @@ from the supplied function, not the example. Follow the same format in every cor
         "  Reads must precede writes; do not generate cases whose returned values depend on random keys."
     )
 
-    RETURNED_KEYS_PROMPT_VERSION = "translation-inputs-s3-returned-chunk-keys-v3"
+    RETURNED_KEYS_PROMPT_VERSION = "translation-inputs-s3-returned-chunk-keys-v4"
     RETURNED_KEYS_SYSTEM_PROMPT = APPEND_SYSTEM_PROMPT.replace(
         "do not generate cases whose returned values depend on random keys.",
         "the reviewed source may return random chunk identifiers. Generate only inputs "
@@ -393,7 +412,7 @@ from the supplied function, not the example. Follow the same format in every cor
         if genome_output:
             if not append_only or returned_chunk_keys:
                 raise ValueError("Genomic outputs require the append-only genomic contract")
-            self.INPUT_PROMPT_VERSION = "translation-inputs-s3-genomic-archive-v2"
+            self.INPUT_PROMPT_VERSION = "translation-inputs-s3-genomic-archive-v3"
             self.INPUT_SYSTEM_PROMPT = self.APPEND_SYSTEM_PROMPT.replace(
                 "do not generate cases whose returned values depend on random keys.",
                 "the reviewed source returns an actual randomly named uploaded file. Generate only inputs, not its name or expected result."
@@ -407,7 +426,7 @@ from the supplied function, not the example. Follow the same format in every cor
         if binary_format:
             from app.providers.S3SpecializedOutputs import VIDEO_DECODE, ML_TRAIN, ML_GENERATE, VIDEO_ANALYSE, EXCAMERA_ENCODE, EXCAMERA_DOWNSTREAM, EXCAMERA_REBASE
             if binary_format in EXCAMERA_DOWNSTREAM and append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-excamera-derived-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-excamera-derived-v3"
                 count = "exactly 3" if binary_format==EXCAMERA_REBASE else "2 or 3"
                 self.INPUT_SYSTEM_PROMPT = """Generate 3 to 6 distinct valid inputs to the original ExCamera stage. Strict JSON only, one object with cases, each case has args (one event) and s3 (one bucket).
 Use """+count+""" consecutive ascending original video segments 00000000.y4m through 00000005.y4m. Use integer quality 0..63, safe simple names and distinct input/output prefixes.
@@ -417,7 +436,7 @@ Example of a valid case:
 "s3":{"buckets":[{"name":"video-data","objects":[{"key":"input/vpxenc","asset":"excamera_vpxenc"},{"key":"input/xc-terminate-chunk","asset":"excamera_xc-terminate-chunk"},{"key":"input/xc-dump","asset":"excamera_xc-dump"},{"key":"input/xc-enc","asset":"excamera_xc-enc"},{"key":"input/00000000.y4m","asset":"excamera_00000000"},{"key":"input/00000001.y4m","asset":"excamera_00000001"},{"key":"input/00000002.y4m","asset":"excamera_00000002"}]}]}}
 Vary segment contents and quality, not just names. Return only inputs, no code, expected values, host paths or Markdown. On correction return new valid cases fixing feedback."""
             elif binary_format==EXCAMERA_ENCODE and append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-excamera-encode-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-excamera-encode-v3"
                 self.INPUT_SYSTEM_PROMPT = """Generate 3 to 6 distinct valid inputs to the original ExCamera encode handler. Strict JSON only, one object with cases, each case has args (one event) and s3 (one bucket).
 Use three original executable aliases and 1..3 distinct original full video segments 00000000.y4m through 00000005.y4m; each segment uses asset alias excamera_ followed by its eight digits. The runtime verifies these assets. Never generate executable contents or expected results.
 Use safe simple names (letters, digits, underscore, hyphen), different input/output prefixes, and integer quality 0..63. Include exactly the three executable objects and the selected video objects, no outputs.
@@ -427,7 +446,7 @@ Example of one case:
 Vary segment count, content and quality, not just names. The original source computes IVF and state files at fixed keys. Return only inputs, no code, host paths or Markdown.
 On correction return distinct new valid cases fixing the feedback."""
             elif binary_format==VIDEO_ANALYSE and not append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-video-analyse-assets-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-video-analyse-assets-v3"
                 self.INPUT_SYSTEM_PROMPT = """Generate 3 to 6 distinct valid inputs to the original video analyse function.
 Return strict JSON with a single cases array; each case contains exactly args (one event object) and s3 (one initial bucket).
 The actual model and its configuration are provided by the runtime. Never generate their binary contents or expected outputs.
@@ -442,7 +461,7 @@ Use diverse actual image contents and group sizes, not just different names. Exa
 All listed objects must be used; no extra buckets or keys. Use simple image filenames. No paths on the host, code, markdown or expected outputs.
 On correction return distinct new cases fixing the diagnosed issue."""
             elif binary_format==ML_GENERATE and append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-ml-generate-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-ml-generate-v3"
                 self.INPUT_SYSTEM_PROMPT = """Generate 3 to 6 distinct valid input cases for the supplied original ML dataset generator.
 Use strict JSON only: one object with cases, each containing exactly args (positional arguments) and s3 (initial fixture).
 The source creates the arrays itself; do not generate arrays, seed files, expected outputs or random identifier names.
@@ -455,7 +474,7 @@ Example of a single valid case (return 3 to 6 distinct cases in the cases array)
 Respect the actual signature and implementation. No source changes, no code, no markdown. Use null, true, false.
 On correction, fix the rejected input constraints and return 3 to 6 distinct cases not yet accepted."""
             elif binary_format==VIDEO_DECODE and append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-video-y4m-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-video-y4m-v3"
                 self.INPUT_SYSTEM_PROMPT = self.APPEND_SYSTEM_PROMPT.replace(
                     "do not generate cases whose returned values depend on random keys.",
                     "the video source returns actual uploaded JPEG keys; never predict those keys or outputs."
@@ -465,7 +484,7 @@ On correction, fix the rejected input constraints and return 3 to 6 distinct cas
                     'Use .y4m video files with even dimensions and small positive frame/batch counts.'
                 )
             elif binary_format==ML_TRAIN and not append_only:
-                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-ml-npy-v2"
+                self.INPUT_PROMPT_VERSION = "translation-inputs-s3-ml-npy-v3"
                 self.INPUT_SYSTEM_PROMPT = self.INPUT_SYSTEM_PROMPT.replace(
                     "or base64 (canonical standard padded base64 for binary data).",
                     'or base64, or npy: {"dtype":"float64","values":[[1,2],[3,4]]} for feature matrices '
@@ -477,6 +496,8 @@ On correction, fix the rejected input constraints and return 3 to 6 distinct cas
                 )
             else:
                 raise ValueError("Binary fixture prompt does not match the reviewed provider contract")
+        if self.FIXTURE_COHERENCE_INSTRUCTIONS not in self.INPUT_SYSTEM_PROMPT:
+            self.INPUT_SYSTEM_PROMPT += self.FIXTURE_COHERENCE_INSTRUCTIONS
 
 class DynamoTestDesigner(TestDesigner):
     """Reuse the MAF input-generation workflow for complete data-only table fixtures."""

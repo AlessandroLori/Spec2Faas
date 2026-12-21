@@ -258,7 +258,8 @@ def _path(value, *, basename=False):
     if (type(value) is not str or len(value)>120 or
             not all(re.fullmatch(r'[A-Za-z0-9_.-]+',part) and part not in ('.','..')
                     for part in value.split('/')) or (basename and '/' in value)):
-        raise ValueError('Expected safe bounded file name or prefix')
+        expected = 'basename (no slash or directories)' if basename else 'relative key prefix'
+        raise ValueError(f'Expected safe bounded file name or prefix: {expected}; got {repr(value)[:100]}')
     return value
 
 

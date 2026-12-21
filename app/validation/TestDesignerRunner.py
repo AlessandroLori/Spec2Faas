@@ -64,10 +64,37 @@ def describe_json_error(exc, *, structural_feedback=False):
     return {'error': message, 'response_excerpt': context}
 
 
+def _rejection_summary(rejection):
+    """Keep the cause visible even when the candidate contains large fixture data."""
+    parts = ['Error: ' + str(rejection['error'])[:700]]
+    if rejection.get('s3_failed_requests'):
+        parts.append('Observed failed S3 requests: ' + encode(rejection['s3_failed_requests'])[:900])
+    if 'args' in rejection:
+        parts.append('Arguments: ' + encode(rejection['args'])[:400])
+    fixture = rejection.get('s3')
+    if isinstance(fixture, dict):
+        inventory = []
+        for bucket in fixture.get('buckets', []):
+            for obj in bucket.get('objects', []):
+                inventory.append({'bucket': bucket['name'], 'key': obj['key'],
+                                  'stored_representation': ','.join(k for k in obj if k != 'key'),
+                                  **({'text_preview': obj['text'][:80]} if 'text' in obj else {})})
+            if not bucket.get('objects'):
+                inventory.append({'bucket': bucket['name'], 'objects': []})
+        parts.append('Canonical initial S3 inventory: ' + encode(inventory)[:600])
+    if 'dynamodb' in rejection:
+        parts.append('Initial DynamoDB fixture (bounded): ' + encode(rejection['dynamodb'])[:400])
+    if 'input' in rejection:
+        parts.append('Rejected input: ' + str(rejection['input'])[:300])
+    if 'response_excerpt' in rejection:
+        parts.append('Response excerpt: ' + str(rejection['response_excerpt'])[:100])
+    return '\n'.join(parts)
+
+
 def feedback(quality, rejected, cases):
     # Full cases and diagnostics remain on disk; bound the model-facing summary.
     accepted = '\n'.join(encode(c['args'])[:400] for c in cases[-8:]) or '(none)'
-    errors = '\n'.join(encode(r)[:500] for r in rejected[-6:]) or '(none)'
+    errors = '\n'.join(_rejection_summary(r) for r in rejected[-6:]) or '(none)'
     return (f'<PREVIOUS GENERATION FEEDBACK>\nAccepted input cases: {len(cases)}\n'
             f'Rejection diagnostics in previous generation: {len(rejected)}\n'
             f'Current line coverage: {format(quality["line_coverage"], ".2f") + "%" if cases else "not measured (no accepted cases)"}\n'
@@ -332,10 +359,12 @@ async def generate_suite(source, designer, reference, run_dir, *, model, minimum
             first = await asyncio.to_thread(reference.execute, *execute_args)
             if first['status'] != 'returned':
                 if first['status'] != 'rejected': raise RuntimeError('Invalid reference status')
-                rejected.append({**case_input, 'error': first['error']}); continue
+                rejected.append({**case_input, 'error': first['error'],
+                                 **({'s3_failed_requests': first['s3_failed_requests']} if s3_inputs and first.get('s3_failed_requests') else {})}); continue
             second = await asyncio.to_thread(reference.execute, *execute_args)
             if second['status'] != 'returned' or encode(first['expected']) != encode(second['expected']):
-                rejected.append({**case_input, 'error': 'Independent reference invocations disagree' if not provider_inputs or second['status'] == 'returned' else 'Second independent invocation rejected: ' + second['error']}); continue
+                rejected.append({**case_input, 'error': 'Independent reference invocations disagree' if not provider_inputs or second['status'] == 'returned' else 'Second independent invocation rejected: ' + second['error'],
+                                 **({'s3_failed_requests': second['s3_failed_requests']} if s3_inputs and second.get('s3_failed_requests') else {})}); continue
             # Use only repeatable executed paths; do not let failed cases inflate coverage.
             if any(first[k] != second[k] for k in ('executed_lines','missing_lines','executed_branches','missing_branches')):
                 rejected.append({**case_input, 'error': 'Independent coverage paths disagree'}); continue
