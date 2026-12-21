@@ -140,7 +140,10 @@ async def prepare_python_for_profiling(*, directory: Path, source_code: str,
                                          entry: str, model: str, ollama_host: str,
                                          max_repairs: int,
                                          pip_requirements: str | None = None,
-                                         test_source: str | None = None) -> dict:
+                                         test_source: str | None = None,
+                                         ollama_num_ctx: int | None = None,
+                                         ollama_think: bool | None = None,
+                                         model_timeout: float | None = None) -> dict:
     """Prepara l'ambiente Python prima della rivalidazione in modalita' reuse.
 
     Il Docker Python e' comune a baseline e profilazione. Nessun LLM modifica
@@ -155,7 +158,9 @@ async def prepare_python_for_profiling(*, directory: Path, source_code: str,
     client = OllamaChatClient(model=model, host=ollama_host)
     try:
         manager = EnvironmentPreparation(directory=directory)
-        agent = FaasDeployer(llm=model, model_client=client)
+        agent = FaasDeployer(
+            llm=model, model_client=client, environment_num_ctx=ollama_num_ctx,
+            environment_ollama_think=ollama_think, environment_timeout_seconds=model_timeout)
         return await agent.prepare_environment(
             manager=manager, language="python", source=source_code,
             entry=entry, max_repairs=max_repairs,
@@ -378,10 +383,13 @@ class PipelineOrchestrator:
             not math.isfinite(timeout_docker) or (timeout_docker <= 0 and timeout_docker != -1)
         ):
             raise ValueError("--timeout-docker deve essere positivo, oppure -1 per nessun timeout")
-        if mode == "reuse" and (ollama_no_think or ollama_think or translator_num_predict is not None
-                                or debugger_num_predict is not None or ollama_num_ctx is not None
-                                or translator_retry_no_think or translator_retries != 2):
-            raise ValueError("Le opzioni Ollama/Translator sono utilizzabili solo in translate")
+        if mode == "reuse" and (translator_num_predict is not None
+                                or debugger_num_predict is not None
+                                or translator_retry_no_think or translator_retries != 2
+                                or (not prepare_environment and
+                                    (ollama_no_think or ollama_think or ollama_num_ctx is not None))):
+            raise ValueError("Le opzioni Translator/Debugger sono utilizzabili solo in translate; "
+                             "contesto e thinking in reuse richiedono --prepare-environment")
         if (type(debug_attempts) is not int
                 or (debug_attempts != -1
                     and not 0 <= debug_attempts <= DebugPipeline.MAX_DEBUG_ATTEMPTS)):
@@ -791,6 +799,9 @@ class PipelineOrchestrator:
                     entry=entry, model=environment_model,
                     ollama_host=ollama_host, max_repairs=environment_max_repairs,
                     pip_requirements=source.python_requirements_text,
+                    ollama_num_ctx=ollama_num_ctx,
+                    ollama_think=True if ollama_think else (False if ollama_no_think else None),
+                    model_timeout=model_timeout,
                     **({"test_source": validation_test_source}
                        if validation_test_source is not None else {}))
                 if (python_environment.get("code_sha256") != suite.source_sha256
@@ -806,7 +817,11 @@ class PipelineOrchestrator:
                 client = OllamaChatClient(model=environment_model, host=ollama_host)
                 manager = EnvironmentPreparation(directory=directory / "environment")
                 try:
-                    agent = FaasDeployer(llm=environment_model, model_client=client)
+                    agent = FaasDeployer(
+                        llm=environment_model, model_client=client,
+                        environment_num_ctx=ollama_num_ctx,
+                        environment_ollama_think=True if ollama_think else (False if ollama_no_think else None),
+                        environment_timeout_seconds=model_timeout)
                     go_environment = await agent.prepare_environment(
                         manager=manager, language="go",
                         source=go_path.read_text(encoding="utf-8"), entry=entry,

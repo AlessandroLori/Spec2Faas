@@ -222,12 +222,27 @@ class FaasDeployer(Executor):
         model_client,
         tool_schema=None,
         server=None,
+        *,
+        environment_num_ctx: int | None = None,
+        environment_ollama_think: bool | None = None,
+        environment_num_predict: int | None = None,
+        environment_timeout_seconds: float | None = None,
     ) -> None:
         super().__init__(id="faas_deployer")
 
         self._model_client = model_client
         self._llm = llm
         self.environment_max_repairs = 10
+        # These settings belong to dependency preparation, not Serverledge deployment.
+        self._environment_options = {
+            key: value for key, value in (
+                ("num_ctx", environment_num_ctx), ("think", environment_ollama_think),
+                ("num_predict", environment_num_predict),
+            ) if value is not None
+        }
+        self._environment_timeout_seconds = (
+            None if environment_timeout_seconds == -1 else environment_timeout_seconds
+        )
         self._role = "FaaS Deployer"
         self._server = server
 
@@ -664,6 +679,8 @@ class FaasDeployer(Executor):
                     pip=pip, **{system_key: apk}, modules=modules, attempt=attempt,
                     enable_cgo=enable_cgo)
                 completed = {**prepared, "llm_repairs": len(history), "llm_attempts": history,
+                             "inference_options": dict(self._environment_options),
+                             "model_timeout_seconds": self._environment_timeout_seconds,
                              "declared_requirements_sha256": (
                                  hashlib.sha256(pip_requirements.encode("utf-8")).hexdigest()
                                  if pip_requirements is not None else None),
@@ -737,10 +754,29 @@ class FaasDeployer(Executor):
                              "build_error": str(exc)[-4500:],
                              "build_log_excerpt": build_diagnostic}
                 while True:
-                    response = await self._model_client.get_response([
+                    request = self._model_client.get_response([
                         LLMMessage(role="system", contents=[system]),
                         LLMMessage(role="user", contents=[json.dumps(input_doc, ensure_ascii=False)]),
-                    ], options={"tools": [tool]})
+                    ], options={"tools": [tool], **self._environment_options})
+                    try:
+                        response = (await request if self._environment_timeout_seconds is None else
+                                    await asyncio.wait_for(request, self._environment_timeout_seconds))
+                    except TimeoutError as timeout_error:
+                        history.append({
+                            "attempt": len(history) + 1, "build_attempt": attempt,
+                            "error_log": str(exc.log_path), "request": input_doc,
+                            "model": self._llm, "inference_options": dict(self._environment_options),
+                            "timeout_seconds": self._environment_timeout_seconds,
+                            "error": "dependency_model_timeout",
+                        })
+                        trace_path = manager.directory / language / "llm_repairs.json"
+                        trace_path.parent.mkdir(parents=True, exist_ok=True)
+                        trace_path.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n",
+                                              encoding="utf-8")
+                        raise TimeoutError(
+                            f"FaaSDeployer {language}: dependency inference timed out "
+                            f"(attempt {len(history)}, configured timeout {self._environment_timeout_seconds}s)"
+                        ) from timeout_error
                     calls = self._tool_calls(response)
                     try:
                         token_count = self._total_tokens(response)
@@ -748,6 +784,8 @@ class FaasDeployer(Executor):
                         token_count = None
                     trace = {"attempt": len(history) + 1, "build_attempt": attempt, "error_log": str(exc.log_path),
                              "request": input_doc, "model": self._llm,
+                             "inference_options": dict(self._environment_options),
+                             "timeout_seconds": self._environment_timeout_seconds,
                              "total_tokens": token_count,
                              "response": response.text if isinstance(response.text, str) else ""}
                     trace_path = manager.directory / language / "llm_repairs.json"

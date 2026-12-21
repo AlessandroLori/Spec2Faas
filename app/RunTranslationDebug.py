@@ -281,7 +281,11 @@ async def run_once(
             manager.prepared_test_designer_python = prepared_python_environment
             manager.python_result = prepared_python_environment
             manager._record(manager.directory / "current_python.json", prepared_python_environment)
-        agent = FaasDeployer(llm=environment_model or model, model_client=environment_client)
+        agent = FaasDeployer(
+            llm=environment_model or model, model_client=environment_client,
+            environment_num_ctx=ollama_num_ctx, environment_ollama_think=ollama_think,
+            environment_num_predict=translator_num_predict,
+            environment_timeout_seconds=model_timeout_seconds)
         agent.environment_max_repairs = environment_max_repairs
     try:
         # Conserva l'interfaccia storica della pipeline se la modalita'
@@ -538,24 +542,24 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     provider_draft.add_argument("--generated-dynamodb-draft", type=Path,
                         help="Experimental validated DynamoDB draft (tests.json); no publication or profiling")
     parser.add_argument("--model-timeout", type=float, default=300.0,
-                        help="Timeout Translator in secondi; -1 disattiva il timeout applicativo")
+                        help="Timeout Translator e FaaSDeployer ambiente in secondi; -1 disattiva il timeout applicativo")
     parser.add_argument("--translator-retries", type=int, default=2,
                         help="Retry del Translator per risposta vuota (0-5, default 2)")
     parser.add_argument("--translator-retry-no-think", action="store_true",
                         help="Nei retry del Translator usa no-think (esplicito, tracciato)")
     parser.add_argument("--translator-num-predict", type=int, default=None,
-                        help="Max token output del Translator; -1 richiede generazione senza limite numerico Ollama")
+                        help="Max token output del Translator e FaaSDeployer ambiente; -1 richiede generazione senza limite numerico Ollama")
     parser.add_argument("--debugger-num-predict", type=int, default=None,
                         help="Max token output del Debugger; -1 richiede generazione senza limite numerico Ollama")
     parser.add_argument("--ollama-num-ctx", type=int, default=None,
-                        help="Finestra di contesto richiesta a Ollama per Translator/Debugger (intero positivo)")
+                        help="Finestra di contesto richiesta a Ollama per Translator/Debugger e FaaSDeployer ambiente (intero positivo)")
     parser.add_argument("--debug-timeout", type=float, default=300.0,
                         help="Timeout Debugger in secondi (default 300); -1 disattiva il timeout applicativo")
     think_group = parser.add_mutually_exclusive_group()
     think_group.add_argument("--ollama-think", action="store_true",
-                             help="Richiede esplicitamente thinking attivo per Translator e Debugger")
+                             help="Richiede esplicitamente thinking attivo per Translator, Debugger e FaaSDeployer ambiente")
     think_group.add_argument("--ollama-no-think", action="store_true",
-                             help="Disattiva esplicitamente thinking per Translator e Debugger")
+                             help="Disattiva esplicitamente thinking per Translator, Debugger e FaaSDeployer ambiente")
     args = parser.parse_args(argv)
     if args.list_prompt_profiles:
         print(profile_help(verbose=args.verbose))

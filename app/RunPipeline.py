@@ -59,24 +59,24 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--translation-run", type=Path, help="Directory contenente report.json e Go validato")
     parser.add_argument("--ollama-host", default=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"))
     parser.add_argument("--model-timeout", type=float, default=300.0,
-                        help="Timeout Translator in secondi (default 300); -1 disattiva il timeout applicativo")
+                        help="Timeout Translator, TestDesigner e FaaSDeployer ambiente in secondi (default 300); -1 disattiva il timeout applicativo")
     parser.add_argument("--translator-retries", type=int, default=2,
                         help="Retry LLM per output iniziale vuoto, da 0 a 5 (default 2)")
     parser.add_argument("--translator-retry-no-think", action="store_true",
                         help="Solo nei retry del Translator, richiedi no-think; registrato nel report")
     parser.add_argument("--translator-num-predict", type=int, default=None,
-                        help="Max token output Translator; -1 richiede nessun tetto numerico ordinario")
+                        help="Max token output Translator e FaaSDeployer ambiente in translate; -1 richiede nessun tetto numerico ordinario")
     parser.add_argument("--debugger-num-predict", type=int, default=None,
                         help="Max token output Debugger; -1 richiede nessun tetto numerico ordinario")
     parser.add_argument("--ollama-num-ctx", type=int, default=None,
-                        help="Finestra di contesto richiesta a Ollama per Translator/Debugger (intero positivo)")
+                        help="Finestra di contesto richiesta a Ollama per Translator/Debugger, TestDesigner e FaaSDeployer ambiente (intero positivo)")
     parser.add_argument("--debug-timeout", type=float, default=300.0,
                         help="Timeout Debugger in secondi (default 300); -1 disattiva il timeout applicativo")
     think_group = parser.add_mutually_exclusive_group()
     think_group.add_argument("--ollama-think", action="store_true",
-                             help="Richiede thinking attivo per Translator e Debugger (solo translate)")
+                             help="Richiede thinking attivo per gli agenti (in reuse solo preparazione ambiente)")
     think_group.add_argument("--ollama-no-think", action="store_true",
-                             help="Disattiva thinking per Translator e Debugger (solo translate)")
+                             help="Disattiva thinking per gli agenti (in reuse solo preparazione ambiente)")
     parser.add_argument("--generate-missing-tests", action="store_true",
                         help="Solo translate: genera test se assenti e supportati dal TestDesigner")
     parser.add_argument("--designer-model", help="Default: stesso modello del Translator")

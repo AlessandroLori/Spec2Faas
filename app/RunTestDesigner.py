@@ -22,7 +22,9 @@ DEFAULT_PYTHON_IMAGE = 'spec2faas-test-designer:py311-coverage7.13.3'
 
 
 async def _prepare_provider_reference(source, folder, report, *, model, client, ollama_host,
-                                      environment_model=None, environment_max_repairs=10):
+                                      environment_model=None, environment_max_repairs=10,
+                                      ollama_num_ctx=None, ollama_think=None,
+                                      designer_num_predict=None, model_timeout=300.0):
     """Reuse the deployer dependency preparation; retain the old image for simple sources."""
     from app.providers.ProviderRuntimeProfile import STANDARD
     from app.providers.ProviderTestRuntime import ProviderTestRuntime, ensure_provider_reference_image
@@ -48,7 +50,11 @@ async def _prepare_provider_reference(source, folder, report, *, model, client, 
             env_client = OllamaChatClient(model=env_model, host=ollama_host)
         try:
             print('[TestDesigner] Preparing provider Python dependencies via FaaSDeployer', flush=True)
-            ordinary = await FaasDeployer(llm=env_model, model_client=env_client).prepare_environment(
+            ordinary = await FaasDeployer(
+                llm=env_model, model_client=env_client,
+                environment_num_ctx=ollama_num_ctx, environment_ollama_think=ollama_think,
+                environment_num_predict=designer_num_predict,
+                environment_timeout_seconds=model_timeout).prepare_environment(
                 manager=manager, language='python', source=source.code, entry=source.candidate.entry_point,
                 pip_requirements=source.python_requirements_text, max_repairs=environment_max_repairs)
         finally:
@@ -116,7 +122,9 @@ async def _design_s3_draft(repository, source, folder, report, *, model,
     try:
         ordinary, instrumentation = await _prepare_provider_reference(
             source, folder, report, model=model, client=client, ollama_host=ollama_host,
-            environment_model=environment_model, environment_max_repairs=environment_max_repairs)
+            environment_model=environment_model, environment_max_repairs=environment_max_repairs,
+            ollama_num_ctx=ollama_num_ctx, ollama_think=ollama_think,
+            designer_num_predict=designer_num_predict, model_timeout=model_timeout)
         print('[TestDesigner] Starting isolated Floci S3 fixture runtime', flush=True)
         # Keep the emulator alive until all independent workload containers have stopped.
         # Its context removes only its own container/networks even after failure.
@@ -168,7 +176,9 @@ async def _design_dynamo_draft(repository, source, folder, report, *, model,
     try:
         ordinary, instrumentation = await _prepare_provider_reference(
             source, folder, report, model=model, client=client, ollama_host=ollama_host,
-            environment_model=environment_model, environment_max_repairs=environment_max_repairs)
+            environment_model=environment_model, environment_max_repairs=environment_max_repairs,
+            ollama_num_ctx=ollama_num_ctx, ollama_think=ollama_think,
+            designer_num_predict=designer_num_predict, model_timeout=model_timeout)
         with ProviderEnvironment(provider='aws') as session:
             report['provider']['emulator_image_id']=session.image_id
             from app.providers.GeneratedDynamoInputs import output_equivalence
@@ -327,7 +337,11 @@ async def design_tests(repository, source, *, output_dir, model, min_line_covera
                     try:
                         print('[TestDesigner] Preparing Python dependencies via FaaSDeployer', flush=True)
                         manager = EnvironmentPreparation(directory=folder/'environment')
-                        deployer = FaasDeployer(llm=env_model, model_client=env_client)
+                        deployer = FaasDeployer(
+                            llm=env_model, model_client=env_client,
+                            environment_num_ctx=ollama_num_ctx, environment_ollama_think=ollama_think,
+                            environment_num_predict=designer_num_predict,
+                            environment_timeout_seconds=model_timeout)
                         prepared = await deployer.prepare_environment(
                             manager=manager, language='python', source=source.code,
                             entry=source.candidate.entry_point, max_repairs=environment_max_repairs,
