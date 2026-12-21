@@ -551,11 +551,12 @@ class EnvironmentPreparation:
                     name, version = spec.split("==", 1)
                     statements += [f"assert m.version({name!r}) == {version!r}, 'Required SDK version mismatch: {name}'"]
             if statements:
+                from app.providers.ProviderRuntimeProfile import THREAD_ENV
                 statement = "; ".join(statements)
                 checked = self._docker([
                     "run", "--rm", "--pull=never", "--network=none", "--read-only",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    "--memory=1g", "--cpus=1", runtime_image,
+                    "--memory=1g", "--cpus=1", *["--env=" + env for env in THREAD_ENV], runtime_image,
                     "python", "-I", "-c", statement], timeout=120)
                 (folder / "imports.log").write_bytes(checked.stderr + checked.stdout)
                 if checked.returncode != 0:

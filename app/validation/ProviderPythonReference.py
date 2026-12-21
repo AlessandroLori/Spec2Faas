@@ -112,7 +112,7 @@ class ProviderPythonReferenceRunner:
                 "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--cpus=1", f"--memory={self.profile.docker_memory}",
                 f"--pids-limit={self.profile.pids_limit}", "--user=65534:65534",
-                *["--env=" + env for env in self.profile.environment],
+                *["--env=" + env for env in self.profile.python_runtime_environment],
                 f"--tmpfs=/tmp:rw,nosuid,noexec,size={self.profile.tmpfs_mib}m", "-i",
                 "--mount", f"type=bind,src={directory.resolve()},dst=/opt/spec2faas-source,readonly",
                 "--mount", f"type=bind,src={staged_worker},dst=/opt/spec2faas-worker.py,readonly",

@@ -17,6 +17,7 @@ import posixpath
 from pathlib import Path
 
 from app.providers.ProviderHttpFixture import ProviderHttpFixture
+from app.providers.ProviderRuntimeProfile import THREAD_ENV
 from app.validation.LocalAssets import stage_assets
 
 
@@ -95,6 +96,8 @@ class StandaloneWorkload(ProfilingWorkload):
 
     def execution_configuration(self, language: str, directory: Path) -> ExecutionConfiguration:
         flags = self.container_flags(directory, writable=False)
+        if language == "python":
+            flags += ["--env=" + env for env in THREAD_ENV]
         if language == "go" and self.go_gomaxprocs is not None:
             flags += ["--env", f"GOMAXPROCS={self.go_gomaxprocs}"]
         return ExecutionConfiguration(self.images[language], tuple(flags), self.program(language, self.entry))
@@ -384,7 +387,7 @@ class ProviderWorkload(ProfilingWorkload):
             flags += ["--mount", f"type=volume,source={scratch_volume},target=/tmp,volume-nocopy"]
         else:
             flags += ["--tmpfs", f"/tmp:rw,nosuid,nodev,{'exec,' if getattr(self,'fixed_assets',False) else ''}size={p.tmpfs_mib}m"]
-        flags += ["--env=" + env for env in p.environment]
+        flags += ["--env=" + env for env in (p.python_runtime_environment if language == "python" else p.environment)]
         if language == "python":
             flags += ["--env", "AWS_CONFIG_FILE=/work/aws_config.ini"]
             program = ("python", "-I", "/work/PythonEnergyHarness.py", "package:function.function", self.entry)

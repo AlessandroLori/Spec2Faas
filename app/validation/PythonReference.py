@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from app.redataset.Models import FunctionSource, auxiliary_files_sha256
+from app.providers.ProviderRuntimeProfile import THREAD_ENV
 
 from .HumanevalCases import HumanEvalCaseExtractor, PreparedSuite
 from .ReFaaSCases import ReFaaSCaseExtractor
@@ -162,7 +163,7 @@ class PythonReferenceRunner:
                 command = [
                     self.docker, "run", "--rm", "--pull=never", *network_args,
                     "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    "--cpus=1", "--memory=1g", "--pids-limit=64", "--user=65534:65534",
+                    "--cpus=1", *["--env=" + env for env in THREAD_ENV], "--memory=1g", "--pids-limit=64", "--user=65534:65534",
                     "--tmpfs=/tmp:rw,nosuid,noexec,size=64m", "-i",
                     "--mount", f"type=bind,src={self._worker_path.resolve()},dst=/opt/spec2faas-reference-worker.py,readonly",
                     "--mount", f"type=bind,src={source_dir.resolve()},dst=/opt/spec2faas-source,readonly",

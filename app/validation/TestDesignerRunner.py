@@ -13,6 +13,7 @@ import uuid
 from .GeneratedTestSuite import MAX_CASES, MIN_CASES, PROVENANCE, COVERAGE_SCOPE, callable_body_lines, digest, encode, source_contract, validate_document
 from .TestDesignerWorker import json_value
 from app.redataset.Models import auxiliary_files_sha256
+from app.providers.ProviderRuntimeProfile import THREAD_ENV
 from .LocalAssets import stage_assets, asset_context
 
 MAX_RESPONSE_BYTES = 131_072
@@ -76,7 +77,7 @@ def feedback(quality, rejected, cases):
             f'Rejected input cases and execution errors:\n{errors}\n'
             f'Previously accepted input cases (bounded summary):\n{accepted}\n'
             '</PREVIOUS GENERATION FEEDBACK>\n\n<ADDITIONAL INSTRUCTIONS>\n'
-            '- Generate additional valid input cases to improve line coverage.\n'
+            '- Generate 3 to 6 additional distinct valid input cases to improve line coverage.\n'
             '- Focus on the uncovered execution paths.\n'
             '- Correct response format errors before generating more inputs. Use strict JSON literals null, true, false.\n'
             '- Use the execution errors to avoid repeating invalid inputs.\n'
@@ -119,7 +120,7 @@ class DockerTestDesignerReference:
                    *(['--memory=3g', '--memory-swap=3g'] if self.model_asset_inference else
                      ['--memory=2g', '--memory-swap=2g'] if self.native_asset_execution else
                      ['--memory=1g', '--memory-swap=1g'] if self.provider_dependencies else ['--memory=512m', '--memory-swap=512m']),
-                   '--cpus=1', '--pids-limit=256' if self.model_asset_inference or self.native_asset_execution else '--pids-limit=64', '--user', f'{os.getuid()}:{os.getgid()}', '--tmpfs',
+                   '--cpus=1', *['--env=' + env for env in THREAD_ENV], '--pids-limit=256' if self.model_asset_inference or self.native_asset_execution else '--pids-limit=64', '--user', f'{os.getuid()}:{os.getgid()}', '--tmpfs',
                    ('/tmp:rw,nosuid,nodev,size=256m,mode=1777' if self.model_asset_inference else
                     '/tmp:rw,nosuid,nodev,exec,size=256m,mode=1777' if self.native_asset_execution else
                     '/tmp:rw,nosuid,nodev,size=64m,mode=1777' if self.provider_dependencies else '/tmp:rw,nosuid,nodev,size=32m,mode=1777'),
@@ -284,7 +285,7 @@ async def generate_suite(source, designer, reference, run_dir, *, model, minimum
             if format_failed:
                 previous += ('\nThe previous response was rejected as a whole BEFORE any case execution. '
                              'Regenerate a fresh complete response using the indented multi-case example in the system prompt. '
-                             f'Return exactly 3 cases, each with args and {fixture_name}, within ONE cases array. '
+                             f'Return 3 to 6 cases, each with args and {fixture_name}, within ONE cases array. '
                              'Check all closing braces and commas between cases. No automatic repair is performed.')
 
         user = designer.build_input_prompt(specification, signature, source.code, previous)

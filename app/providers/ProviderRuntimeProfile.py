@@ -73,6 +73,12 @@ class ProviderRuntimeProfile:
     profiling_emergency_fraction: float = 0.85
     profiling_memory_mib: int | None = None
 
+    @property
+    def python_runtime_environment(self) -> tuple[str, ...]:
+        """Keep Python numerical libraries within the one-CPU workload budget."""
+        values = {item.split("=", 1)[0]: item for item in (*self.environment, *THREAD_ENV)}
+        return tuple(values.values())
+
     def __post_init__(self):
         for name in ('memory_mib', 'tmpfs_mib', 'pids_limit', 'python_timeout_seconds',
                      'go_timeout_seconds', 'build_timeout_seconds', 'asset_file_limit',
